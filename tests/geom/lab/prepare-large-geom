@@ -1,0 +1,22 @@
+#!/bin/bash
+set -eu
+G=$(cat geom7-dir)
+base=$(echo "$T"/freespace.????????)
+v5base=$(echo "$T"/v5native6.????????)
+inputs=("$base/dec-14.5" "$base/bin-15.2" "$v5base/blank-14.5" "$v5base/blank-15.2")
+names=(v4-20TB v4-20TiB v5-20TB v5-20TiB)
+for v in 14.5 15.2; do
+    mkdir "$G/$v/large-repair"
+    for i in 0 1 2 3; do
+        src=${inputs[i]}
+        name=${names[i]}
+        dest="$G/$v/large-repair/$name"
+        test -f "$src" && test ! -L "$src" && test ! -e "$dest"
+        cp --sparse=always -- "$src" "$dest"
+        python3 alpha/tests/geom/corrupt-agf.py "$dest" --last-ag |tee "$dest.injection"
+        status=0
+        xfs_repair -n -m 3500 -f "$dest" > "$dest.before-repair" 2>&1 || status=$?
+        echo "BEFORE_REPAIR $v $name $status"
+        test "$status" = 1
+    done
+done

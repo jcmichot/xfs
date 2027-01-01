@@ -1,0 +1,18 @@
+#!/bin/bash
+set -eu
+. ./env
+W=$(cat dev12-dir)
+. "$here/guests.sh"
+v=$1; sys=$D/vm$v
+build="$W/regression-$v"; fault=$(cat "$W/fault-$v.out")
+cd "$W/v4-matrix/inputs"
+bsd_guest native "$v-normal" "$build" DONE_SPACE "dec-$v" "bin-$v"
+rm -rf "$v-normal.iso" "$v-normal.iso-root"
+offline "dec-$v" "bin-$v"
+linux_guest linux-check "$v-linux-readback" ',readonly=on' READBACK_OK 2 "dec-$v" "bin-$v"
+for name in "dec-$v" "bin-$v"; do python3 "$here/physical.py" "$name" > "$name.physical"; done
+bsd_guest fault "$v-space-fault" "$fault" DONE_FAULT "dec-fault-$v" "bin-fault-$v"
+rm -rf "$v-space-fault.iso" "$v-space-fault.iso-root"
+linux_guest replay "$v-space-replay" '' REPLAY_OK 2 "dec-fault-$v" "bin-fault-$v"
+offline "dec-fault-$v" "bin-fault-$v"
+echo PASS

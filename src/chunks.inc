@@ -22,21 +22,20 @@ static int grow_chunk(struct volume *fs, struct changes *c, uint8_t *sb,
 	uint8_t *a = (c->base ? c->other : c->ag) + 512;
 	if (!valid_crc(a, 512, 216) || be32dec(a) != 0x58414746 ||
 	    be32dec(a + 8) != pair->agno || be32dec(a + 12) != pair->length ||
-	    memcmp(a + 64, fs->uuid, 16) || be32dec(a + 16) != 1 ||
-	    be32dec(a + 20) != 2 || be32dec(a + 24) != 5 ||
+	    memcmp(a + 64, fs->uuid, 16) || !agf_roots(c, a, pair->length) ||
 	    be32dec(a + 28) != 1 || be32dec(a + 32) != 1 || !be32dec(a + 36))
 		return EOPNOTSUPP;
 	int e;
-	if ((e = read_block(fs, pair->base + 1, &c->bno)) ||
-	    (e = read_block(fs, pair->base + 2, &c->cnt)) ||
-	    (e = read_block(fs, pair->base + 5, &c->rmap)))
+	if ((e = read_block(fs, pair->base + bno_root_block(c), &c->bno)) ||
+	    (e = read_block(fs, pair->base + cnt_root_block(c), &c->cnt)) ||
+	    (e = read_block(fs, pair->base + rmap_root_block(c), &c->rmap)))
 		return e;
-	if (!leaf_ok(fs, c->bno, pair->base + 1, 0x41423342) ||
-	    !leaf_ok(fs, c->cnt, pair->base + 2, 0x41423343))
+	if (!leaf_ok(fs, c->bno, pair->base + bno_root_block(c), 0x41423342) ||
+	    !leaf_ok(fs, c->cnt, pair->base + cnt_root_block(c), 0x41423343))
 		return EIO;
 	if ((e = rm_stage(fs, c, a)))
 		return e;
-	struct ranges ranges = {0};
+	struct ranges ranges __attribute__((cleanup(ranges_cleanup))) = {0};
 	if ((e = read_ranges(c, a, &ranges, pair->length)))
 		return e;
 	struct interval *tail = ranges.item + ranges.count - 1;
@@ -110,9 +109,12 @@ static int grow_chunk(struct volume *fs, struct changes *c, uint8_t *sb,
 	be16enc(rec + 4, 0);
 	rec[6] = rec[7] = 64;
 	be64enc(rec + 8, UINT64_MAX);
-	memcpy(ft + 56 + n * 16, rec, 16);
+	unsigned free_records = be16dec(ft + 6);
+	if (free_records >= MAX_CHUNKS)
+		return ENOSPC;
+	memcpy(ft + 56 + free_records * 16, rec, 16);
 	be16enc(t + 6, n + 1);
-	be16enc(ft + 6, n + 1);
+	be16enc(ft + 6, free_records + 1);
 	be32enc(agi + 16, be32dec(agi + 16) + 64);
 	be32enc(agi + 28, be32dec(agi + 28) + 64);
 	be32enc(agi + 32, first * 8);

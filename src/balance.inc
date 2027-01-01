@@ -99,26 +99,28 @@ static int node_return(struct changes *c, struct ranges *r, uint8_t *ip,
 /* Update the back link in the next sibling in the same commit.
  * Use a private page and verify its original forward relationship. */
 static int backlink(struct volume *fs, struct changes *c, unsigned level,
-		    uint64_t next, uint64_t old, uint64_t replacement,
+		    uint64_t next_pointer, uint64_t old_block, uint64_t replacement_block,
 		    uint64_t ino)
 {
-	if (next == UINT64_MAX)
+	if (next_pointer == UINT64_MAX)
 		return 0;
 	struct bm_frame *f = &c->path[10 + level];
-	if (f->page || next >= fs->blocks || !next ||
-	    owner_check(fs, next, 1, ino, BM_OWNER))
+	uint64_t next_block;
+	if (f->page || physical(fs, next_pointer, &next_block) || !next_block ||
+	    owner_check(fs, next_block, 1, ino, BM_OWNER))
 		return EIO;
-	int e = read_block(fs, next, &f->page);
+	int e = read_block(fs, next_block, &f->page);
 	if (e)
 		return e;
 	uint8_t *p = f->page;
 	if (be32dec(p) != 0x424d4133 || be16dec(p + 4) != level ||
-	    be64dec(p + 8) != old || be64dec(p + 24) != next * 8 ||
+	    be64dec(p + 8) != encoded_fsb(fs, old_block) ||
+	    be64dec(p + 24) != next_block * 8 ||
 	    memcmp(p + 40, fs->uuid, 16) || be64dec(p + 56) != ino ||
 	    !valid_crc(p, BS, 64))
 		return EIO;
-	be64enc(p + 8, replacement);
-	f->disk = next;
+	be64enc(p + 8, encoded_fsb(fs, replacement_block));
+	f->disk = next_block;
 	f->dirty = true;
 	return 0;
 }
@@ -128,8 +130,8 @@ static int backlink(struct volume *fs, struct changes *c, unsigned level,
 static int previous_child(struct volume *fs, struct bm_frame *parent,
 			  unsigned level, uint64_t ino, uint64_t *child)
 {
-	uint64_t disk = be64dec(parent->page + 8);
-	if (!disk || disk >= fs->blocks ||
+	uint64_t disk;
+	if (physical(fs, be64dec(parent->page + 8), &disk) || !disk ||
 	    owner_check(fs, disk, 1, ino, BM_OWNER))
 		return EIO;
 	uint8_t *p;
@@ -138,7 +140,7 @@ static int previous_child(struct volume *fs, struct bm_frame *parent,
 		return e;
 	unsigned nr = be16dec(p + 6);
 	if (!nr || nr > BM_LIMIT || be32dec(p) != 0x424d4133 ||
-	    be16dec(p + 4) != level + 1 || be64dec(p + 16) != parent->disk ||
+	    be16dec(p + 4) != level + 1 || be64dec(p + 16) != encoded_fsb(fs, parent->disk) ||
 	    be64dec(p + 24) != disk * 8 ||
 	    memcmp(p + 40, parent->page + 40, 24) || !valid_crc(p, BS, 64))
 		e = EIO;
@@ -228,7 +230,7 @@ static int push_key(struct volume *fs, struct changes *c, struct ranges *r,
 		be16enc(ip + CORE + 2, 1);
 		be64enc(ip + CORE + 4, be64dec(BK(q, 0)));
 		be64enc(ip + CORE + 4 + 8 * ((root_space(ip) - 4) / 16),
-			f->peer_disk);
+			encoded_fsb(fs, f->peer_disk));
 		return 0;
 	}
 	be16enc(p + 6, left);
@@ -236,10 +238,10 @@ static int push_key(struct volume *fs, struct changes *c, struct ranges *r,
 	if ((e = backlink(fs, c, level, be64dec(q + 16), f->disk, f->peer_disk,
 			  be64dec(ip + 152))))
 		return e;
-	be64enc(p + 16, f->peer_disk);
-	be64enc(q + 8, f->disk);
+	be64enc(p + 16, encoded_fsb(fs, f->peer_disk));
+	be64enc(q + 8, encoded_fsb(fs, f->disk));
 	return push_key(fs, c, r, ip, level + 1, be64dec(BK(q, 0)),
-			f->peer_disk);
+			encoded_fsb(fs, f->peer_disk));
 }
 
 static int split_leaf(struct volume *fs, struct changes *c, struct ranges *r,
@@ -261,10 +263,10 @@ static int split_leaf(struct volume *fs, struct changes *c, struct ranges *r,
 	if ((e = backlink(fs, c, 0, be64dec(c->right + 16), c->bm_disk,
 			  c->right_disk, be64dec(ip + 152))))
 		return e;
-	be64enc(c->bm + 16, c->right_disk);
-	be64enc(c->right + 8, c->bm_disk);
+	be64enc(c->bm + 16, encoded_fsb(fs, c->right_disk));
+	be64enc(c->right + 8, encoded_fsb(fs, c->bm_disk));
 	return push_key(fs, c, r, ip, 1, be64dec(c->right + 72) >> 9,
-			c->right_disk);
+			encoded_fsb(fs, c->right_disk));
 }
 
 static int join_edge(struct volume *fs, struct changes *c, struct ranges *r,
@@ -280,7 +282,7 @@ static int join_edge(struct volume *fs, struct changes *c, struct ranges *r,
 	uint8_t *count = root ? ip + CORE + 2 : parent->page + 6;
 	unsigned nr = be16dec(count), n = be16dec(p + 6);
 	unsigned at = c->slot[level + 1];
-	if (!nr || !n || at >= nr || be64dec(ptrs + 8 * at) != disk)
+	if (!nr || !n || at >= nr || be64dec(ptrs + 8 * at) != encoded_fsb(fs, disk))
 		return EIO;
 	if (nr == 1) {
 		if (root && level && n <= (root_space(ip) - 4) / 16) {
@@ -300,17 +302,17 @@ static int join_edge(struct volume *fs, struct changes *c, struct ranges *r,
 	}
 	bool across = !at && !root && be64dec(parent->page + 8) != UINT64_MAX;
 	bool forward = !at && !across;
-	uint64_t sibling;
+	uint64_t sibling_pointer, sibling;
 retry_sibling:
 	if (across) {
 		int error = previous_child(fs, parent, level, be64dec(ip + 152),
-					   &sibling);
+					   &sibling_pointer);
 		if (error)
 			return error;
 	} else
-		sibling = be64dec(ptrs + 8 * (forward ? 1 : at - 1));
-	if (!sibling || sibling >= fs->blocks ||
-	    be64dec(p + (forward ? 16 : 8)) != sibling ||
+		sibling_pointer = be64dec(ptrs + 8 * (forward ? 1 : at - 1));
+	if (physical(fs, sibling_pointer, &sibling) || !sibling ||
+	    be64dec(p + (forward ? 16 : 8)) != sibling_pointer ||
 	    owner_check(fs, sibling, 1, be64dec(ip + 152), BM_OWNER))
 		return EIO;
 	uint8_t *tmp;
@@ -320,7 +322,7 @@ retry_sibling:
 	unsigned m = be16dec(tmp + 6);
 	if (!m || m > BM_LIMIT || be32dec(tmp) != 0x424d4133 ||
 	    be16dec(tmp + 4) != level ||
-	    be64dec(tmp + (forward ? 8 : 16)) != disk ||
+	    be64dec(tmp + (forward ? 8 : 16)) != encoded_fsb(fs, disk) ||
 	    be64dec(tmp + 24) != sibling * 8 || memcmp(tmp + 40, p + 40, 24) ||
 	    !valid_crc(tmp, BS, 64)) {
 		g_free(tmp);
@@ -384,39 +386,88 @@ retry_sibling:
 	return join_edge(fs, c, r, ip, level + 1);
 }
 
-/* Exact suffix removal. Never release a partially shared mapping. */
-static int edge_trim(struct volume *fs, struct changes *c, struct ranges *r,
-		     uint8_t *ip)
+/*
+ * Trim the rightmost leaf. If a request crosses an entire leaf, retain
+ * its first record until a merge/redistribution has made it reachable
+ * in the preceding leaf. The caller repeats the transaction until the
+ * requested EOF is reached. Every committed intermediate EOF is valid.
+ */
+static int
+edge_trim(struct volume *fs, struct changes *c, struct ranges *ranges,
+    uint8_t *inode)
 {
-	unsigned nr = c->leaf_count;
-	uint64_t keep = howmany(c->newsize, BS);
-	while (nr) {
-		uint8_t *ex = c->bm + 72 + 16 * (nr - 1);
-		uint64_t off = be64dec(ex) >> 9, v = be64dec(ex + 8),
-			 disk = v >> 21;
-		unsigned len = v & 0x1fffff;
-		if (off < keep) {
-			if (off + len > keep)
-				return EOPNOTSUPP;
-			break;
-		}
-		if (disk < c->base || disk - c->base >= fs->agsize ||
-		    be64dec(ip + 64) < len)
+	unsigned original_count = c->leaf_count, remaining = original_count;
+	uint64_t keep_blocks = howmany(c->newsize, BS);
+	const uint8_t *first_record = c->bm + 72;
+	uint64_t first_offset = be64dec(first_record) >> 9;
+	uint64_t first_length = be64dec(first_record + 8) & 0x1fffff;
+	if (keep_blocks <= first_offset) {
+		/* Do not leave an empty external leaf. Its predecessor can
+		 * absorb the retained entry when join_edge runs below. */
+		if (be64dec(c->bm + 8) == UINT64_MAX)
 			return EOPNOTSUPP;
-		int e = drop_owner(c, r, disk, len, be64dec(ip + 152), off);
-		if (e)
-			return e;
-		be64enc(c->ag + 144, be64dec(c->ag + 144) + len);
-		be64enc(ip + 64, be64dec(ip + 64) - len);
-		memset(ex, 0, 16);
-		nr--;
+		keep_blocks = first_offset + first_length;
+		c->newsize = keep_blocks * BS;
 	}
-	if (!nr || nr == c->leaf_count)
+	while (remaining) {
+		uint8_t *extent = c->bm + 72 + 16 * (remaining - 1);
+		uint64_t logical_block = be64dec(extent) >> 9;
+		unsigned block_count = be64dec(extent + 8) & 0x1fffff;
+		uint64_t disk_block;
+		if (extent_physical(fs, extent, &disk_block))
+			return EIO;
+		unsigned retained = keep_blocks <= logical_block ? 0 :
+		    MIN(keep_blocks - logical_block, block_count);
+		if (retained == block_count)
+			break;
+		if (disk_block < c->base || disk_block - c->base >= fs->agsize ||
+		    be64dec(inode + 64) < block_count)
+			return EOPNOTSUPP;
+		int error;
+		if (!retained) {
+			error = drop_owner(c, ranges, disk_block, block_count,
+			    be64dec(inode + 152), logical_block);
+			if (error)
+				return error;
+			memset(extent, 0, 16);
+			remaining--;
+		} else {
+			/* Shorten the initialized tail mapping and its exact
+			 * reverse-map record together, retaining the prefix. */
+			unsigned count = be16dec(c->rmap + 6), index = 0;
+			for (; index < count; index++) {
+				uint8_t *owner = c->rmap + 56 + 24 * index;
+				if (c->base + be32dec(owner) != disk_block ||
+				    be32dec(owner + 4) != block_count ||
+				    be64dec(owner + 8) != be64dec(inode + 152) ||
+				    be64dec(owner + 16) != logical_block)
+					continue;
+				error = return_range(ranges, disk_block - c->base + retained,
+				    block_count - retained);
+				if (error)
+					return error;
+				be32enc(owner + 4, retained);
+				extent_store(fs, extent, disk_block, retained);
+				break;
+			}
+			if (index == count)
+				return EIO;
+		}
+		unsigned released = block_count - retained;
+		be64enc(c->ag + 144, be64dec(c->ag + 144) + released);
+		be64enc(inode + 64, be64dec(inode + 64) - released);
+		if (retained)
+			break;
+	}
+	if (!remaining)
 		return EOPNOTSUPP;
-	be16enc(c->bm + 6, nr);
-	be64enc(ip + 24, be64dec(ip + 24) - (c->leaf_count - nr));
-	be64enc(ip + 56, c->newsize);
-	return join_edge(fs, c, r, ip, 0);
+	be16enc(c->bm + 6, remaining);
+	be64enc(inode + 24, be64dec(inode + 24) -
+	    (original_count - remaining));
+	be64enc(inode + 56, c->newsize);
+	if (remaining == original_count)
+		return 0;
+	return join_edge(fs, c, ranges, inode, 0);
 }
 
 /* A new minimum affects ancestors until the first nonzero slot. */
@@ -436,7 +487,9 @@ static int punch_record(struct volume *fs, struct changes *c,
 		uint8_t *ex = c->bm + 72 + i * 16;
 		if (be64dec(ex) != ((uint64_t)c->logical << 9))
 			continue;
-		uint64_t value = be64dec(ex + 8), disk = value >> 21;
+		uint64_t value = be64dec(ex + 8), disk;
+		if (extent_physical(fs, ex, &disk))
+			return EIO;
 		unsigned len = value & 0x1fffff;
 		if (!len || len * (uint64_t)BS != c->newsize ||
 		    disk < c->base || disk - c->base >= fs->agsize ||

@@ -1,0 +1,28 @@
+#!/bin/bash
+set -eu
+. ./env
+W=$(cat dev12-dir)
+. "$here/guests.sh"
+cd "$W"
+image=bin-holes; log=holes-read-linux
+mkdir "$log"
+sed "/^add('init', init.encode())/i add('deep', Path('deep-fault-linux').read_bytes())" "$root/tools/recovery_init.py" >"$log/recovery_init.py"
+{
+    sed '/^mount -t xfs/,$d' "$root/tools/recovery_init.sh"
+    echo 'touch /XFS_DISPOSABLE_GUEST'
+    echo 'mount -t xfs -o ro,nouuid,norecovery,nodev,nosuid /dev/vda /mnt'
+    sed -n 's/^rm /test ! -e /p' holes-linux/recovery_init.sh
+    for prefix in hole14 hole15; do
+        echo "/deep enumerate $prefix 31 32 80 255"
+        echo "/deep read $prefix 31 32 80 255"
+    done
+    for prefix in a14 a15; do echo "/deep read $prefix 31 32 300 220"; done
+    echo 'umount /mnt'
+    echo 'echo READ_DONE'
+    printf 'trap - EXIT\npoweroff -f\n'
+} > "$log/recovery_init.sh"
+python3 "$log/recovery_init.py" "$LINUX_MODULES" "$BUSYBOX" "$log/init.cpio"
+boot=(-kernel "$LINUX_KERNEL" -initrd "$log/init.cpio" -append 'console=ttyS0 panic=1')
+guest "$log" ',readonly=on' "$image"
+grep '^READ_DONE' "$log.txt"
+echo PASS

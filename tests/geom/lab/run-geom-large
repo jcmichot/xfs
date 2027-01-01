@@ -1,0 +1,30 @@
+#!/bin/bash
+set -eu
+v=$1
+sys=$D/vm$v
+G=$(cat geom7-dir)
+root=$PWD/alpha
+base=$(echo "$T"/freespace.????????)
+v5base=$(echo "$T"/v5native6.????????)
+iso="$G/$v/large-iso-root"
+mkdir -p "$iso"
+cp -a "$base/$v-normal.iso-root/." "$iso/"
+case "$v" in
+    14.5) binary=repair-port/xfs_repair;;
+    15.2) binary=repair-port/build15/xfs_repair;;
+esac
+cp "$binary" "$iso/xfs_repair"
+cp "$root/tests/geom/guest-large.sh" "$iso/test"
+genisoimage -quiet -R -b boot/cdboot -no-emul-boot -o "$G/$v/large.iso" "$iso"
+inputs=("$base/dec-14.5" "$base/bin-15.2" "$v5base/blank-14.5" "$v5base/blank-15.2")
+args=()
+for f in "${inputs[@]}"; do
+    test -f "$f" && test ! -L "$f"
+    case "$f" in "$T"/*) ;; *) exit 99;; esac
+    args+=(-drive "file=$f,if=virtio,format=raw,readonly=on")
+done
+timeout 1200 qemu-system-x86_64 -accel tcg -vga none -display none -serial stdio -m 4096 -cpu max -nic none -no-reboot \
+    -boot d -cdrom "$G/$v/large.iso" "${args[@]}" > "$G/$v/large.raw" 2>&1
+tr -d '\r' < "$G/$v/large.raw" > "$G/$v/large.txt"
+grep -E '^(BEGIN_LARGE|GEOM_LARGE_OK|GEOM_LARGE_PASS)' "$G/$v/large.txt"
+grep -q '^GEOM_LARGE_PASS' "$G/$v/large.txt"

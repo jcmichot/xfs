@@ -1,0 +1,20 @@
+#!/bin/bash
+set -eu
+. ./env
+v=15.2
+sys=$D/vm$v
+W=$(cat dev11-dir)
+. "$here/guests.sh"
+here=$root/tests/production-v4
+cd "$W"
+grep -q '^PASS$' "$W/wrap.status"
+bsd_guest postwrap postwrap-15.2 "$W/build-$v" DONE_POSTWRAP exact
+rm -rf postwrap-15.2.iso postwrap-15.2.iso-root
+xfs_repair -n -m 2800 -f exact > postwrap-15.2.repair 2>&1
+xfs_db -r -f -c 'agf 18' -c 'p bnolevel cntlevel longest freeblks' -c 'agi 18' -c 'p count freecount' -c 'path /d18/payload' -c bmap exact > postwrap-15.2.geometry
+bsd_guest postwrap-fault postwrap-fault-15.2 "$W/fault-build-$v" DONE_FAULT exact
+rm -rf postwrap-fault-15.2.iso postwrap-fault-15.2.iso-root
+cd "$root/.."
+bash run-dev11-linux fault-replay postwrap-replay b15
+bash run-dev11-linux postwrap-read postwrap-read
+echo PASS

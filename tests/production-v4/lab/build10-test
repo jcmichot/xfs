@@ -1,0 +1,8 @@
+#!/bin/bash
+set -eu
+version=$1
+source=$2
+output=$3
+sys=$D/vm$version
+clang-19 -target x86_64-unknown-freebsd$version --sysroot="$sys" -O2 -Wall -Werror -c "$source" -o "$output.o"
+ld.lld-19 -static -o "$output" "$sys/usr/lib/crt1.o" "$sys/usr/lib/crti.o" "$output.o" "$sys/usr/lib/libc.a" "$sys/usr/lib/crtn.o"

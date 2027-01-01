@@ -13,6 +13,67 @@ struct inode_pair {
 	unsigned existing, other_count, other_free;
 };
 
+/*
+ * A Linux FINOBT contains only chunks with at least one free inode.
+ * When both trees are leaves, validate the relationship without requiring
+ * identical record positions. Sparse inode chunks remain unsupported.
+ */
+static int
+inode_leaf_validate(const uint8_t *inobt, const uint8_t *finobt,
+    unsigned *free_count, bool *independent)
+{
+	unsigned inode_records = be16dec(inobt + 6);
+	unsigned free_records = be16dec(finobt + 6);
+	if (inode_records > MAX_CHUNKS || free_records > inode_records)
+		return EIO;
+	unsigned free_index = 0, total_free = 0;
+	for (unsigned index = 0; index < inode_records; index++) {
+		const uint8_t *record = inobt + 56 + 16 * index;
+		if (record[7]) {
+			if (free_index == free_records ||
+			    memcmp(record, finobt + 56 + 16 * free_index, 16))
+				return EIO;
+			free_index++;
+		}
+		total_free += record[7];
+	}
+	if (free_index != free_records)
+		return EIO;
+	*free_count = total_free;
+	*independent = inode_records != free_records;
+	return 0;
+}
+
+/* Insert, replace or remove the FINOBT record after updating INOBT.
+ * There is space for a reinserted record because the INOBT leaf includes
+ * every chunk, including ones omitted by FINOBT. */
+static int
+inode_leaf_update_free(uint8_t *finobt, const uint8_t *record)
+{
+	unsigned count = be16dec(finobt + 6), index = 0;
+	uint32_t start_inode = be32dec(record);
+	while (index < count &&
+	    be32dec(finobt + 56 + 16 * index) < start_inode)
+		index++;
+	uint8_t *slot = finobt + 56 + 16 * index;
+	bool exists = index < count && be32dec(slot) == start_inode;
+	if (record[7]) {
+		if (!exists) {
+			if (count >= MAX_CHUNKS)
+				return ENOSPC;
+			memmove(slot + 16, slot, 16 * (count - index));
+			be16enc(finobt + 6, ++count);
+		}
+		memcpy(slot, record, 16);
+	} else if (exists) {
+		memmove(slot, slot + 16, 16 * (count - index - 1));
+		memset(finobt + 56 + 16 * (--count), 0, 16);
+		be16enc(finobt + 6, count);
+	} else
+		return EIO;
+	return 0;
+}
+
 #include "inopath.inc"
 static int inode_select(struct volume *fs, struct inode_pair *pair,
 			uint8_t **pages, uint64_t *blocks, uint64_t wanted)
@@ -186,7 +247,7 @@ static int inode_split(struct volume *fs, struct inode_pair *pair,
 		if (error || moved)
 			return error;
 	}
-	struct ranges ranges = {0};
+	struct ranges ranges __attribute__((cleanup(ranges_cleanup))) = {0};
 	int e = read_ranges(c, agf, &ranges, pair->length);
 	if (e)
 		return e;

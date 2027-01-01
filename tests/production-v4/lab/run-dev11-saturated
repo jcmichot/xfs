@@ -1,0 +1,22 @@
+#!/bin/bash
+set -eu
+. ./env
+v=$1
+sys=$D/vm$v
+W=$(cat dev11-dir)
+. "$here/guests.sh"
+here=$root/tests/production-v4
+cd "$W"
+case "$v" in 14.5) prefix=a14;; 15.2) prefix=a15;; esac
+# Independently verify the starting state on each pass.
+xfs_db -r -f -c 'agf 18' -c 'p bnolevel cntlevel longest freeblks' -c 'agi 18' -c 'p count freecount' exact > "$v-saturated.before"
+grep -qx 'longest = 2' "$v-saturated.before"
+grep -qx 'freecount = 0' "$v-saturated.before"
+bsd_guest "saturated-$v" "$v-saturated" "$W/build-$v" DONE_SATURATED exact
+rm -rf "$v-saturated.iso" "$v-saturated.iso-root"
+xfs_repair -n -m 2800 -f exact > "$v-saturated.repair" 2>&1
+xfs_db -r -f -c 'agf 18' -c 'p bnolevel cntlevel longest freeblks' -c 'agi 18' -c 'p count freecount' -c "path /d18/$prefix-fallback" -c 'p core.mode core.size' -c bmap -c 'path /d18/payload' -c bmap exact > "$v-saturated.geometry"
+# Check physical allocation rather than inferring it from a successful read.
+case "$v" in 14.5) offset=16;; 15.2) offset=32;; esac
+awk -v offset="$offset" '$1=="data" && $2=="offset" && $3==offset {if($6 !~ /^\(18\// && $8==3) success=1} END{exit !success}' "$v-saturated.geometry"
+echo PASS

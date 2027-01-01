@@ -55,7 +55,7 @@ static int large_add(uint8_t *p, uint32_t hash, unsigned addr)
  * staged summary instead of writing two versions of the same block. */
 static int large_relocate(struct volume *fs, struct node *n,
 			  struct leaf_image *l, struct componentname *cn,
-			  uint64_t ino, uint8_t *leaf)
+			  uint64_t ino, unsigned type, uint8_t *leaf)
 {
 	unsigned pages = n->size / BS, need = roundup2(12 + cn->cn_namelen, 8);
 	if (l->used + 2 > nitems(l->extra))
@@ -102,7 +102,7 @@ static int large_relocate(struct volume *fs, struct node *n,
 			    be16dec(data->p + 50) != len)
 				return EIO;
 			unsigned pos;
-			if ((e = da_place(data->p, cn, ino, false, &pos)))
+			if ((e = da_place(data->p, cn, ino, type, &pos)))
 				return e;
 			be16enc(best, be16dec(data->p + 50));
 			return large_add(leaf, name_hash(cn),
@@ -128,7 +128,7 @@ static int refill_group(struct volume *fs, struct node *n, struct leaf_image *l,
 	for (unsigned i = 0; i < nr; i++) {
 		unsigned src = first + i;
 		uint8_t *best = summary + 64 + 2 * i;
-		if (!src || src == db || be16dec(best) > BS / 2)
+		if (src == db || be16dec(best) > BS / 2)
 			continue;
 		struct da_buffer *d = &l->extra[l->used++];
 		d->type = 0x5800;
@@ -148,7 +148,9 @@ static int refill_group(struct volume *fs, struct node *n, struct leaf_image *l,
 				continue;
 			}
 			live++;
-			if (!off && r[8] && r[9 + r[8]] == 1)
+			/* Block zero is a valid donor, but the dot entries
+			 * and a staged rename destination must not move. */
+			if (!off && da_movable(r, l->avoid_name))
 				off = j;
 			j += roundup2(12 + r[8], 8);
 		}
@@ -170,7 +172,7 @@ static int refill_group(struct volume *fs, struct node *n, struct leaf_image *l,
 			    be32dec(item + 4) != src * (BS / 8) + off / 8)
 				continue;
 			unsigned pos;
-			if ((e = da_place(empty, &name, be64dec(r), false,
+			if ((e = da_place(empty, &name, be64dec(r), r[9 + r[8]],
 					  &pos)))
 				return e;
 			da_unused(p, off, roundup2(12 + r[8], 8));
@@ -211,7 +213,7 @@ static int large_refill(struct volume *fs, struct node *n, struct leaf_image *l,
 }
 static int large_edit(struct volume *fs, struct node *n, struct block_image *b,
 		      struct leaf_image *l, struct componentname *cn,
-		      struct componentname *to, uint64_t ino, bool remove)
+		      struct componentname *to, uint64_t ino, unsigned type, bool remove)
 {
 	unsigned pages = n->size / BS, db = 0, pos = 0;
 	uint32_t hash = name_hash(cn);
@@ -251,7 +253,7 @@ static int large_edit(struct volume *fs, struct node *n, struct block_image *b,
 			if (pos + need <= BS && be64dec(r) == ino &&
 			    r[8] == cn->cn_namelen &&
 			    !memcmp(r + 9, cn->cn_nameptr, r[8]) &&
-			    r[9 + r[8]] == 1) {
+			    r[9 + r[8]] == type) {
 				if (be16dec(r + need - 2) != pos ||
 				    be16dec(child + 58) >= nr)
 					return EIO;
@@ -329,13 +331,13 @@ selected:;
 			if (be16dec(b->page + 50) <
 			    roundup2(12 + to->cn_namelen, 8)) {
 				be16enc(best, be16dec(b->page + 50));
-				return large_relocate(fs, n, l, to, ino, child);
+				return large_relocate(fs, n, l, to, ino, type, child);
 			}
 			cn = to;
 		}
 	}
 	if (!remove || to) {
-		if ((e = da_place(b->page, cn, ino, false, &pos)))
+		if ((e = da_place(b->page, cn, ino, type, &pos)))
 			return e;
 		if ((e = large_add(child, hash, db * (BS / 8) + pos / 8)))
 			return e;

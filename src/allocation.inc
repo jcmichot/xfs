@@ -20,6 +20,15 @@ struct da_buffer {
 	unsigned type, bytes;
 };
 struct changes {
+	/* Directory growth whose caller logs all changed RMAP children. */
+	bool directory_page;
+	/* Leaf1 promotion allocates a LeafN and a free-space page together;
+	 * finish the reverse map only after separating their logical keys. */
+	bool directory_pair;
+	/* New remote symlink: the inode is still a free slot on disk.
+	 * Stage its first block without publishing the inode page. */
+	bool new_inode;
+	uint64_t avoid_base;
 	/* Directory page reservations share the BMAP and allocator commit. */
 	struct da_buffer *reserve;
 	unsigned reserved;
@@ -36,16 +45,67 @@ struct changes {
 	struct rm_child *rm;
 	uint64_t right_disk, pair;
 	unsigned children, changed, rm_height, rm_target;
+	/* Explicit AGF root addresses for Linux-created trees. Zero
+	 * retains the native fixed-position allocator's original layout. */
+	unsigned bno_root, cnt_root, rmap_root;
 	bool fl_dirty;
+	bool flatten_rmap; /* Bounded height-2 RMAP rewrite during file trim. */
 	unsigned rm_capacity;
 	uint64_t bm_disk;
 	uint8_t *ag, *bno, *cnt, *rmap, *page;
 	uint64_t iblock, base;
 	uint8_t *other;
 	bool convert, shrink, hole, noalloc;
-	unsigned logical, second;
+	uint64_t logical;
+	unsigned second;
 	uint64_t newsize;
 };
+
+static unsigned
+rmap_root_block(const struct changes *changes)
+{
+	return changes->rmap_root ? changes->rmap_root : 5;
+}
+
+static unsigned
+bno_root_block(const struct changes *changes)
+{
+	return changes->bno_root ? changes->bno_root : 1;
+}
+
+static unsigned
+cnt_root_block(const struct changes *changes)
+{
+	return changes->cnt_root ? changes->cnt_root : 2;
+}
+
+/* A Linux AG may retain a promoted root at a different block even
+ * after shrinking back to one leaf. All mutation paths must use the
+ * checked AGF addresses, not the native formatter's initial layout. */
+static bool
+agf_roots(struct changes *c, const uint8_t *agf, unsigned length)
+{
+	unsigned bno = be32dec(agf + 16), cnt = be32dec(agf + 20);
+	unsigned rmap = be32dec(agf + 24);
+	if (!bno || bno >= length || !cnt || cnt >= length ||
+	    !rmap || rmap >= length || bno == cnt || bno == rmap || cnt == rmap)
+		return false;
+	c->bno_root = bno;
+	c->cnt_root = cnt;
+	c->rmap_root = rmap;
+	return true;
+}
+
+static bool
+rmap_child_block(const struct changes *changes, unsigned block,
+    unsigned ag_length)
+{
+	/* Block 5 can be a child after Linux promotes the original root. */
+	return block >= 5 && block < ag_length &&
+	    block != rmap_root_block(changes) &&
+	    block != bno_root_block(changes) &&
+	    block != cnt_root_block(changes);
+}
 
 static void seal_block(uint8_t *p, unsigned len, unsigned off)
 {
@@ -190,7 +250,7 @@ static uint8_t *log_trees(uint8_t *p, uint32_t tid, struct changes *c)
 	 * vacated slot on shrink, capped at the end of the leaf. */
 	unsigned rb =
 	    MIN(BS, roundup2(56 + 24U * (1 + be16dec(c->rmap + 6)), 128));
-	p = log_prefix(p, tid, c->base * 8 + 40, 8, 0x2000, c->rmap,
+	p = log_prefix(p, tid, (c->base + rmap_root_block(c)) * 8, 8, 0x2000, c->rmap,
 		       c->pair ? BS : MAX(rb, 1024U));
 	if (c->pair)
 		for (unsigned i = 0; i < c->children; i++)
@@ -205,11 +265,11 @@ static uint8_t *log_trees(uint8_t *p, uint32_t tid, struct changes *c)
 								6),
 					128));
 	if (!c->convert) {
-		unsigned bytes = MAX(
-		    256U, roundup2(56 + 8U * (1 + be16dec(c->bno + 6)), 128));
-		p = log_prefix(p, tid, c->base * 8 + 8, 8, 0x2000, c->bno,
+		unsigned bytes = MIN(BS, MAX(256U,
+		    roundup2(56 + 8U * (1 + be16dec(c->bno + 6)), 128)));
+		p = log_prefix(p, tid, (c->base + bno_root_block(c)) * 8, 8, 0x2000, c->bno,
 			       bytes);
-		p = log_prefix(p, tid, c->base * 8 + 16, 8, 0x2000, c->cnt,
+		p = log_prefix(p, tid, (c->base + cnt_root_block(c)) * 8, 8, 0x2000, c->cnt,
 			       bytes);
 		p = log_prefix(p, tid, c->base * 8 + 1, 1, 0x2800, group + 512,
 			       128);
@@ -231,7 +291,7 @@ static int write_trees(struct volume *fs, struct changes *c, uint64_t lsn)
 				return e;
 		}
 	uint8_t *tree[] = {c->rmap, c->bno, c->cnt};
-	unsigned blocks[] = {5, 1, 2};
+	unsigned blocks[] = {rmap_root_block(c), bno_root_block(c), cnt_root_block(c)};
 	for (unsigned i = 0; i < (c->convert ? 1U : 3U); i++) {
 		be64enc(tree[i] + 24, lsn);
 		seal_block(tree[i], BS, 52);
@@ -256,7 +316,7 @@ static int write_trees(struct volume *fs, struct changes *c, uint64_t lsn)
 	}
 	return 0;
 }
-static uint8_t *creation_item(uint8_t *, uint32_t, uint8_t *, unsigned);
+static uint8_t *creation_item(uint8_t *, uint32_t, uint8_t *, uint64_t, unsigned);
 
 /* Allocation metadata shared by file growth and allocating renames.
  * The inode page belongs to the caller, including shared parent pages. */
@@ -333,7 +393,7 @@ static int layout_commit(struct volume *fs, struct changes *c, uint8_t *ip)
 	le32enc(p + 4, 40);
 	le32enc(p + 8, tid);
 	le32enc(p + 12, regions);
-	p = creation_item(p + 16, tid, ip,
+	p = creation_item(p + 16, tid, ip, c->iblock,
 			  c->root_dirty	  ? 72 + 16 * be16dec(ip + CORE + 2)
 			  : c->leaf_count ? 0
 			  : c->right	  ? 104
@@ -428,11 +488,13 @@ static int layout_prepare(struct volume *fs, struct node *n, struct changes *c,
 	/* Stage the external leaf before looking up the final extent.
 	 * For sparse files EOF and allocated block counts differ. */
 	bool file = (be16dec(n->data + 2) & S_IFMT) == S_IFREG;
+	bool symlink = (be16dec(n->data + 2) & S_IFMT) == S_IFLNK;
+	bool tree_rmap = file || symlink || (c->reserve && c->punch) || (c->directory_page &&
+	    (add == 1 || (c->directory_pair && add == 2)) && !c->reserve && !c->shrink && !c->cow &&
+	    (be16dec(n->data + 2) & S_IFMT) == S_IFDIR);
 	if (file && !c->cow && !c->hole && !c->shrink && n->size && n->count &&
 	    be64dec(n->data + 64) != howmany(n->size, BS) &&
 	    !(be16dec(n->data + 90) & 2)) {
-		if (n->size >= (1ULL << 40))
-			return EFBIG;
 		c->hole = true;
 		c->logical = howmany(n->size, BS);
 	}
@@ -441,22 +503,19 @@ static int layout_prepare(struct volume *fs, struct node *n, struct changes *c,
 		unsigned roots = be16dec(n->data + CORE + 2);
 		if (n->forklen < 20 || !roots || roots > (n->forklen - 4) / 16)
 			return EIO;
-		uint64_t lower = be64dec(n->data + CORE + 4 + 8 * (roots - 1));
 		edge = c->reserve || c->punch || be16dec(n->data + CORE) > 1 ||
 		       (c->hole && n->count >= BM_LIMIT) ||
-		       (c->shrink && n->count > BM_LIMIT &&
-			c->newsize % BS == 0 && c->newsize / BS > lower);
+		       (c->shrink && (roots > 2 || n->count > 2 * BM_LIMIT));
 	}
 	if (edge) {
 		if ((e = deep_leaf(fs, n, c, add)))
 			return e;
-	} else if (file && !c->cow && n->count >= 21 &&
+	} else if (file && !c->cow &&
+		   (n->data[5] == BTREE || n->count >= n->forklen / 16) &&
 		   (!c->shrink || n->data[5] == BTREE)) {
 		if ((e = bm_stage(fs, n, c)))
 			return e;
 		if (!c->hole && !c->shrink) {
-			if (n->size >= (1ULL << 40))
-				return EFBIG;
 			c->hole = true;
 			c->logical = howmany(n->size, BS);
 		}
@@ -467,13 +526,15 @@ static int layout_prepare(struct volume *fs, struct node *n, struct changes *c,
 	 * remains a single-AG transaction. For a new file, rotate the first
 	 * choice and search every full-size group with supported AGF roots. */
 	uint64_t local_count = c->leaf_count ? c->leaf_count : n->count;
-	uint64_t first =
-	    n->count ? (be64dec((c->bm ? c->bm + 72 : n->data + CORE) +
-				16 * (c->cow ? c->cow_index : local_count - 1) +
-				8) >>
-			21) /
-			   fs->agsize
-		     : n->ino % fs->agcount;
+	uint64_t first = n->ino % fs->agcount;
+	if (n->count) {
+		const uint8_t *record = (c->bm ? c->bm + 72 : n->data + CORE) +
+		    16 * (c->cow ? c->cow_index : local_count - 1);
+		uint64_t physical_start;
+		if (extent_physical(fs, record, &physical_start))
+			return EIO;
+		first = physical_start / fs->agsize;
+	}
 	/* Keep directory data and hash pages in separate full AGs so
 	 * both can grow contiguously even with alternating insertions.
 	 * Keep AG0 available for aligned inode chunks. Ordinary files
@@ -502,6 +563,7 @@ static int layout_prepare(struct volume *fs, struct node *n, struct changes *c,
 		if (map_block(fs, n, c->logical, &disk) || !disk)
 			return EIO;
 		first = disk / fs->agsize;
+		c->rm_target = disk % fs->agsize;
 	}
 	bool search = !n->count || (c->reserve && !c->punch);
 	if (first >= fs->agcount)
@@ -509,17 +571,23 @@ static int layout_prepare(struct volume *fs, struct node *n, struct changes *c,
 	if ((e = read_block(fs, 0, &c->ag)))
 		return e;
 	uint8_t *group = NULL;
-	unsigned groupno = 0;
+	unsigned groupno = 0, group_length = 0;
 	for (unsigned step = 0; step < (search ? fs->agcount : 1); step++) {
 		groupno = (first + step) % fs->agcount;
 		c->base = (uint64_t)groupno * fs->agsize;
-		if (fs->blocks - c->base < fs->agsize)
+		if (c->new_inode && c->base == c->avoid_base)
+			continue;
+		/* The last AG can be shorter than the nominal stride. */
+		group_length = MIN((uint64_t)fs->agsize, fs->blocks - c->base);
+		if (group_length < 16)
 			continue;
 		if (c->base && (e = read_block(fs, c->base, &c->other)))
 			return e;
 		group = c->base ? c->other : c->ag;
 		uint8_t *hdr = group + 512;
-		if (!valid_crc(hdr, 512, 216) || memcmp(hdr + 64, fs->uuid, 16))
+		if (be32dec(hdr) != 0x58414746 || be32dec(hdr + 12) != group_length ||
+		    be32dec(hdr + 8) != groupno || !valid_crc(hdr, 512, 216) ||
+		    memcmp(hdr + 64, fs->uuid, 16) || !agf_roots(c, hdr, group_length))
 			return EIO;
 		if (search && c->reserve) {
 			bool usable;
@@ -538,10 +606,9 @@ static int layout_prepare(struct volume *fs, struct node *n, struct changes *c,
 			}
 		} else if (!search ||
 			   (be32dec(hdr + 56) > add &&
-
 			    be32dec(hdr + 28) == 1 && be32dec(hdr + 32) == 1 &&
 			    (be32dec(hdr + 36) == 1 ||
-			     (file && be32dec(hdr + 36) > 1 &&
+			     (tree_rmap && be32dec(hdr + 36) > 1 &&
 			      be32dec(hdr + 36) <= 16))))
 			break;
 		if (c->other)
@@ -551,25 +618,37 @@ static int layout_prepare(struct volume *fs, struct node *n, struct changes *c,
 	}
 	if (!group)
 		return ENOSPC;
-	if ((e = read_block(fs, c->base + 1, &c->bno)) ||
-	    (e = read_block(fs, c->base + 2, &c->cnt)) ||
-	    (e = read_block(fs, c->base + 5, &c->rmap)) ||
+	uint8_t *a = group + 512;
+	if (be32dec(a + 28) != 1 || be32dec(a + 32) != 1 ||
+	    !be32dec(a + 36) || be32dec(a + 36) > 16 ||
+	    (!tree_rmap && be32dec(a + 36) != 1))
+		return EOPNOTSUPP;
+	if ((e = read_block(fs, c->base + bno_root_block(c), &c->bno)) ||
+	    (e = read_block(fs, c->base + cnt_root_block(c), &c->cnt)) ||
+	    (e = read_block(fs, c->base + rmap_root_block(c), &c->rmap)) ||
 	    (e = read_block(fs, c->iblock, &c->page)))
 		return e;
-	uint8_t *a = group + 512, *ip = c->page + (n->ino % 8) * 512;
-	if (memcmp(n->data, ip, 512) || !valid_crc(ip, 512, 100) ||
+	uint8_t *ip = c->page + (n->ino % 8) * 512;
+	if (!valid_crc(ip, 512, 100) ||
+	    (c->new_inode ? (be16dec(ip) != 0x494e || ip[4] != 3 ||
+	     be16dec(ip + 2) || be64dec(ip + 152) != n->ino ||
+	     memcmp(ip + 160, fs->uuid, 16)) : memcmp(n->data, ip, 512)) ||
 	    !valid_crc(c->ag, 512, 224) || !valid_crc(a, 512, 216) ||
 	    be32dec(a) != 0x58414746 || be32dec(a + 8) != groupno ||
-	    be32dec(a + 12) != fs->agsize || be32dec(a + 16) != 1 ||
-	    be32dec(a + 20) != 2 || be32dec(a + 24) != 5 ||
+	    be32dec(a + 12) != group_length ||
+	    be32dec(a + 16) != bno_root_block(c) ||
+	    be32dec(a + 20) != cnt_root_block(c) ||
+	    be32dec(a + 24) != rmap_root_block(c) ||
 	    be32dec(a + 28) != 1 || be32dec(a + 32) != 1 ||
-	    (!file && be32dec(a + 36) != 1) ||
-	    !leaf_ok(fs, c->bno, c->base + 1, 0x41423342) ||
-	    !leaf_ok(fs, c->cnt, c->base + 2, 0x41423343) ||
-	    (!file && !leaf_ok(fs, c->rmap, c->base + 5, 0x524d4233)))
+	    (!tree_rmap && be32dec(a + 36) != 1) ||
+	    !leaf_ok(fs, c->bno, c->base + bno_root_block(c), 0x41423342) ||
+	    !leaf_ok(fs, c->cnt, c->base + cnt_root_block(c), 0x41423343) ||
+	    (!tree_rmap && !leaf_ok(fs, c->rmap, c->base + rmap_root_block(c), 0x524d4233)))
 		return EIO;
+	if (c->new_inode)
+		memcpy(ip, n->data, 512);
 	c->rm_capacity = RMAP_MAX;
-	struct ranges ranges = {0};
+	struct ranges ranges __attribute__((cleanup(ranges_cleanup))) = {0};
 	if ((e = read_ranges(c, a, &ranges, fs->agsize)))
 		return e;
 	/* Select the free interval before descending. A simultaneous BMAP
@@ -589,15 +668,18 @@ static int layout_prepare(struct volume *fs, struct node *n, struct changes *c,
 			}
 		}
 	}
-	if (file && c->shrink && !c->punch && n->count && !c->leaf_count &&
+	if ((file || symlink) && c->shrink && !c->punch && n->count && !c->leaf_count &&
 	    be32dec(a + 36) > 1) {
 		const uint8_t *records = c->bm ? c->bm + 72 : n->data + CORE;
-		uint64_t disk =
-		    be64dec(records + 16 * (local_count - 1) + 8) >> 21;
-		if (disk >= c->base && disk - c->base < fs->agsize)
+		uint64_t disk;
+		if (extent_physical(fs, records + 16 * (local_count - 1), &disk))
+			return EIO;
+		if (disk >= c->base && disk - c->base < group_length)
 			c->rm_target = disk - c->base;
 	}
-	if (file && (e = rm_stage(fs, c, a)))
+	c->flatten_rmap = file && c->shrink && !c->reserve &&
+	    be32dec(a + 36) == 2 && be32dec(a + 80) <= 49;
+	if (tree_rmap && (e = rm_stage(fs, c, a)))
 		return e;
 	struct interval *tail = ranges.item + ranges.count - 1;
 	unsigned free_start = tail->start, avail = tail->length;
@@ -605,7 +687,7 @@ static int layout_prepare(struct volume *fs, struct node *n, struct changes *c,
 	if (!nr || nr > c->rm_capacity || (be64dec(ip + 120) & 24) != 24 ||
 	    be64dec(ip + 24) != n->count)
 		return EOPNOTSUPP;
-	unsigned used = n->data[5] == LOCAL ? 0 : howmany(n->size, BS);
+	uint64_t used = n->data[5] == LOCAL ? 0 : howmany(n->size, BS);
 	if (c->cow || c->hole || c->shrink)
 		used = be64dec(ip + 64);
 	uint8_t *fork = c->bm ? c->bm + 72 : ip + CORE;
@@ -615,12 +697,15 @@ static int layout_prepare(struct volume *fs, struct node *n, struct changes *c,
 	uint64_t l = n->count ? be64dec(last) : 0,
 		 b = n->count ? be64dec(last + 8) : 0;
 	unsigned len = b & 0x1fffff;
-	uint64_t phys = b >> 21;
+	uint64_t phys = 0;
+	if (n->count && extent_physical(fs, last, &phys))
+		return EIO;
 	c->convert = l == (1ULL << 63);
-	unsigned position = local_count, logical = used;
+	unsigned position = local_count;
+	uint64_t logical = used;
 	if (c->hole || c->shrink) {
 		/* Count allocated blocks independently from logical offsets. */
-		unsigned total = 0;
+		uint64_t total = 0;
 		uint64_t end = 0;
 		for (unsigned i = 0; i < local_count; i++) {
 			uint8_t *ex = fork + 16 * i;
@@ -653,7 +738,8 @@ static int layout_prepare(struct volume *fs, struct node *n, struct changes *c,
 			l = be64dec(last);
 			b = be64dec(last + 8);
 			len = b & 0x1fffff;
-			phys = b >> 21;
+			if (extent_physical(fs, last, &phys))
+				return EIO;
 		}
 	} else if (c->convert) {
 		if (n->count != 1 || n->size || add > len || phys < c->base ||
@@ -687,7 +773,7 @@ static int layout_prepare(struct volume *fs, struct node *n, struct changes *c,
 			     ? dir_punch(fs, n, c, &ranges, ip)
 			 : c->punch	 ? punch_record(fs, c, &ranges, ip)
 			 : c->leaf_count ? edge_trim(fs, c, &ranges, ip)
-					 : trim_fork(c, &ranges, ip, used)))
+					 : trim_fork(fs, c, &ranges, ip, used)))
 			return e;
 		write_ranges(c, a, &ranges);
 	} else if (c->convert) {
@@ -697,7 +783,7 @@ static int layout_prepare(struct volume *fs, struct node *n, struct changes *c,
 		be64enc(match + 16, 0);
 		be32enc(match + 4, add);
 		be64enc(last, 0);
-		be64enc(last + 8, (phys << 21) | add);
+		extent_store(fs, last, phys, add);
 		if (add < len) {
 			if (nr >= c->rm_capacity || n->forklen < 32)
 				return ENOSPC;
@@ -712,7 +798,7 @@ static int layout_prepare(struct volume *fs, struct node *n, struct changes *c,
 			be64enc(next + 16, (1ULL << 61) | add);
 			be16enc(c->rmap + 6, nr + 1);
 			be64enc(last + 16, (1ULL << 63) | ((uint64_t)add << 9));
-			be64enc(last + 24, ((phys + add) << 21) | (len - add));
+			extent_store(fs, last + 16, phys + add, len - add);
 			be64enc(ip + 24, 2);
 		} else
 			be16enc(ip + 90, be16dec(ip + 90) & ~2U);
@@ -745,6 +831,9 @@ static int layout_prepare(struct volume *fs, struct node *n, struct changes *c,
 			   (l >> 9) + len == logical) {
 			if (!match)
 				return EIO;
+			/* A carry into the startblock field would redirect data. */
+			if (add > 0x1fffffU - len)
+				return EFBIG;
 			be32enc(match + 4, len + add);
 			be64enc(last + 8, b + add);
 		} else {
@@ -770,7 +859,7 @@ static int layout_prepare(struct volume *fs, struct node *n, struct changes *c,
 			be64enc(r + 16, logical);
 			be16enc(c->rmap + 6, nr + 1);
 			be64enc(ex, (uint64_t)logical << 9);
-			be64enc(ex + 8, ((uint64_t)*target << 21) | add);
+			extent_store(fs, ex, *target, add);
 			be64enc(ip + 24, n->count + 1);
 		}
 		if (be64dec(c->ag + 144) < add)
@@ -810,9 +899,10 @@ static int layout_prepare(struct volume *fs, struct node *n, struct changes *c,
 			} else
 				be16enc(c->bm + 6, c->leaf_count + 1);
 		}
-	} else if (file && c->bm && (e = bm_finish(fs, n, c, ip, ip)))
+	} else if ((file || (c->directory_page && !c->directory_pair)) && c->bm &&
+	    (e = bm_finish(fs, n, c, ip, ip)))
 		return e;
-	if (file && (e = rm_finish(fs, c, a)))
+	if (tree_rmap && !c->directory_pair && (e = rm_finish(fs, c, a)))
 		return e;
 	*out = ip;
 	return 0;
@@ -858,8 +948,8 @@ static void release_changes(struct volume *fs, struct changes c, int e)
 	uint8_t *pages[] = {c.ref, c.right, c.bm,   c.ag,   c.bno,
 			    c.cnt, c.rmap,  c.page, c.other};
 	uint64_t blocks[] = {c.ref_disk, c.right_disk, c.bm_disk,
-			     0,		 c.base + 1,   c.base + 2,
-			     c.base + 5, c.iblock,     c.base};
+			     0,		 c.base + bno_root_block(&c), c.base + cnt_root_block(&c),
+			     c.base + rmap_root_block(&c), c.iblock,     c.base};
 	for (unsigned i = 0; i < nitems(pages); i++)
 		if (pages[i]) {
 			if (e)

@@ -76,13 +76,15 @@ static int lr_chunk(struct lr_state *s, const uint8_t *f)
 	    start > fs->agsize - 8)
 		return EIO;
 	uint64_t disk = (uint64_t)ag * fs->agsize + start;
+	if (disk >= fs->blocks || fs->blocks - disk < 8)
+		return EIO;
 	for (unsigned i = 0; i < 8; i++) {
 		uint8_t *p;
 		int e = lr_get(s, disk + i, 1, &p);
 		if (e)
 			return e;
 		for (unsigned j = 0; j < 8; j++, p += 512) {
-			uint64_t ino = (disk + i) * 8 + j;
+			uint64_t ino = (encoded_fsb(fs, disk + i) << 3) | j;
 			if (be16dec(p) == 0x494e && p[4] == 3 &&
 			    be64dec(p + 152) == ino &&
 			    !memcmp(p + 160, fs->uuid, 16) &&
@@ -108,11 +110,13 @@ static int lr_inode(struct lr_state *s, const uint8_t *f)
 	if (s->off[1] != 56 || s->nr != 3 || s->off[2] != 232)
 		return EOPNOTSUPP;
 	unsigned flags = le32dec(f + 4), size = le16dec(f + 10);
-	uint64_t ino = le64dec(f + 16), sector = le64dec(f + 40);
+	uint64_t ino = le64dec(f + 16), sector = le64dec(f + 40), inode_block;
+	if (physical(fs, ino >> 3, &inode_block))
+		return EIO;
 	if ((flags != 3 && flags != 5) || le16dec(f + 8) || !size ||
 	    size > 336 || s->bytes - 232 != roundup2(size, 4) || ino < 128 ||
-	    ino / 8 >= fs->blocks || sector > ino || le32dec(f + 48) != 32 ||
-	    ino - sector >= 32 || le32dec(f + 52) != (ino - sector) * 512)
+	    sector != inode_log_sector(ino, inode_block) || le32dec(f + 48) != 32 ||
+	    le32dec(f + 52) != (ino % 32) * 512)
 		return EOPNOTSUPP;
 	const uint8_t *core = f + 56;
 	if (le16dec(core) != 0x494e || core[4] != 3 ||
@@ -128,7 +132,7 @@ static int lr_inode(struct lr_state *s, const uint8_t *f)
 		   le64dec(core + 24)))
 		return EIO;
 	uint8_t *p;
-	int e = lr_get(s, ino / 8, 1, &p);
+	int e = lr_get(s, inode_block, 1, &p);
 	if (e)
 		return e;
 	p += (ino % 8) * 512;
@@ -328,9 +332,9 @@ static int lr_deferred(struct lr_state *s, const uint8_t *f)
 			return EOPNOTSUPP;
 		for (unsigned i = 0; i < count; i++) {
 			const uint8_t *ex = f + 16 + i * stride;
-			uint64_t block = le64dec(ex + (stride == 16 ? 0 : 8));
+			uint64_t encoded_block = le64dec(ex + (stride == 16 ? 0 : 8)), block;
 			unsigned len = le32dec(ex + (stride == 16 ? 8 : 24));
-			if (!len || block >= s->fs->blocks ||
+			if (!len || physical(s->fs, encoded_block, &block) ||
 			    len > s->fs->blocks - block ||
 			    len > s->fs->agsize - block % s->fs->agsize)
 				return EIO;

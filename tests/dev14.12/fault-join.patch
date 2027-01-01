@@ -1,0 +1,48 @@
+--- a/src/xfs.c
++++ b/src/xfs.c
+@@ -99,6 +99,9 @@
+ 	uint64_t logbase;
+ 	bool logged;
+ 	int stop_after, cachelarge;
++#ifdef XFS_FAULT_INJECTION
++	bool stop_after_join, stop_after_root_join;
++#endif
+ 	bool recovercore, recoverlayout, recoverlinux;
+ 	const uint8_t *replay, *chain, *decoded, *replay_summary;
+ 	unsigned chain_bytes, decoded_bytes, chain_ops;
+@@ -1047,7 +1050,7 @@
+ 	static const char *opts[] = {"from", "v4write", "cachelarge",
+ 				     "recovercore", "recoverlayout", "recoverlinux",
+ #ifdef XFS_FAULT_INJECTION
+-				     "stopcommit",
++				     "stopcommit", "stopjoin", "stopjoinroot",
+ #endif
+ 				     NULL};
+ 	struct nameidata nd;
+@@ -1092,6 +1095,8 @@
+ 	fs->cachelarge = !vfs_getopt(mp->mnt_optnew, "cachelarge", NULL, NULL);
+ #ifdef XFS_FAULT_INJECTION
+ 	fs->stop_after = !vfs_getopt(mp->mnt_optnew, "stopcommit", NULL, NULL);
++	fs->stop_after_join = !vfs_getopt(mp->mnt_optnew, "stopjoin", NULL, NULL);
++	fs->stop_after_root_join = !vfs_getopt(mp->mnt_optnew, "stopjoinroot", NULL, NULL);
+ #endif
+ 	sx_init(&fs->inode_lock, "xfs inode updates");
+ 	fs->cache = malloc(sizeof(*fs->cache), M_XRO, M_WAITOK | M_ZERO);
+--- a/src/dirjoin.inc
++++ b/src/dirjoin.inc
+@@ -219,6 +219,15 @@
+             if (entry->dirty && !entry->retired)
+                 reserve_copy(reservation, &entry->buffer);
+         }
++#ifdef XFS_FAULT_INJECTION
++    /* Arm only a successfully staged layout commit. The namespace
++     * unlink preceding this optional compaction is already durable. */
++    if (!error && (fs->stop_after_join ||
++        (dense_leaf1 && fs->stop_after_root_join))) {
++        fs->stop_after = 1;
++        printf("xfs: stopping at directory join of logical page %u\n", removed);
++    }
++#endif
+     return reserve_finish(fs, directory, reservation, inode, error) == 0;
+ }
+ 

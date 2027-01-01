@@ -6,7 +6,7 @@
 static void compact_page(struct volume *fs, struct node *n, unsigned db)
 {
 	unsigned pages = n->size / BS, slot = db % DA_BESTS;
-	if (db >= pages || !db || fs->failed || fs->replay || n->data[82])
+	if (db >= pages || !db || fs->failed || fs->replay || !empty_attribute_fork(n->data))
 		return;
 	uint8_t *src = NULL, *dest = NULL, *sum = NULL, *root = NULL;
 	uint64_t sd, dd, fd, rd, pd = 0;
@@ -29,7 +29,8 @@ static void compact_page(struct volume *fs, struct node *n, unsigned db)
 	if (!off)
 		goto done;
 	uint8_t *r = src + off;
-	if (!r[8] || r[9 + r[8]] != 1)
+	if (!r[8] || (r[9 + r[8]] != XFT_REG && r[9 + r[8]] != XFT_SYMLINK &&
+	    r[9 + r[8]] != XFT_DIR))
 		goto done;
 	struct componentname cn = {.cn_nameptr = (char *)r + 9,
 				   .cn_namelen = r[8]};
@@ -78,7 +79,7 @@ static void compact_page(struct volume *fs, struct node *n, unsigned db)
 	if (!out || large_page(fs, n, target, &dd, &dest) ||
 	    !da_valid_data(fs, n, dd, dest) ||
 	    be16dec(out) != be16dec(dest + 50) ||
-	    da_place(dest, &cn, be64dec(r), false, &pos))
+	    da_place(dest, &cn, be64dec(r), r[9 + r[8]], &pos))
 		goto done;
 	uint32_t hash = name_hash(&cn);
 	if (large_page(fs, n, DA_ROOT, &rd, &root) ||

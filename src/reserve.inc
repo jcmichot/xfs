@@ -2,9 +2,10 @@
  * Reserve space before changing a directory entry. A failed operation
  * can leave a valid split or an empty data page, never half a name.
  * The caller holds inode_lock and the destination vnode lock. */
+#define DA_RESERVE_CAP 20
 struct da_reservation {
 	struct changes change;
-	struct da_buffer page[4];
+	struct da_buffer page[DA_RESERVE_CAP];
 };
 static struct da_buffer *reserve_page(struct da_reservation *r, uint64_t disk,
 				      unsigned type)
@@ -311,7 +312,11 @@ static int large_prepare(struct volume *fs, struct node *n,
 {
 	if (!large_dir(n))
 		return 0;
-	if (fs->failed || n->data[82] || be64dec(n->data + 120) != 24)
+	/* Linux can reserve an attribute fork even when it contains no
+	 * attribute extents. The directory BMAP editor already respects the
+	 * actual fork boundary. Reject populated attribute forks only. */
+	if (fs->failed || !empty_attribute_fork(n->data) ||
+	    be64dec(n->data + 120) != 24)
 		return EOPNOTSUPP;
 	for (unsigned attempt = 0; attempt < 12; attempt++) {
 		uint8_t *p;

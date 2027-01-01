@@ -1,0 +1,48 @@
+#!/bin/bash
+set -eu
+version=$1
+case "$version" in 14.5) name=dec; ag=22;; 15.2) name=bin; ag=28;; *) exit 2;; esac
+sys=$D/vm$version
+W=$(cat dev10-dir)
+. "$here/guests.sh"
+here=$root/tests/v5shrink
+cd "$W/shrink"
+build="$W/shrink/build-$version"
+report() {
+   xfs_db -r -f -c 'path /last-ag/fragment' -c 'p core.format core.size core.nblocks core.nextents core.forkoff v3.inumber' \
+        -c "agf $ag" -c 'p freeblks flcount btreeblks rmaplevel rmapblocks' \
+        -c 'sb 0' -c 'p fdblocks' "$name-$version" > "$name-$version.$1"
+}
+report initial
+bsd_guest grow "$version-grow" "$build" DONE_GROW "$name-$version"
+offline "$name-$version"
+mv "$name-$version.repair" "$name-$version.grown-repair"
+report grown
+xfs_db -r -f -c 'path /last-ag/fragment' -c 'p u3.bmbt.level u3.bmbt.numrecs' "$name-$version" >> "$name-$version.grown"
+grep -q 'u3.bmbt.level = 2' "$name-$version.grown"
+rm -rf "$version-grow.iso" "$version-grow.iso-root"
+bsd_guest trim "$version-trim" "$build" DONE_TRIM "$name-$version"
+offline "$name-$version"
+report final
+grep -q '^core.nblocks = 0$' "$name-$version.final"
+grep -q '^core.nextents = 0$' "$name-$version.final"
+rm -rf "$version-trim.iso" "$version-trim.iso-root"
+log="$version-linux-check"
+mkdir "$log"
+cp "$root/tools/recovery_init.py" "$log/recovery_init.py"
+{
+    sed '/^mount -t xfs/,$d' "$root/tools/recovery_init.sh"
+    cat <<'SCRIPT'
+mount -t xfs -o ro,nouuid,norecovery,nodev,nosuid /dev/vda /mnt
+test "$(stat -c '%s %b' /mnt/last-ag/fragment)" = '0 0'
+umount /mnt
+echo TRIM_LINUX_PASS
+trap - EXIT
+poweroff -f
+SCRIPT
+} > "$log/recovery_init.sh"
+python3 "$log/recovery_init.py" "$LINUX_MODULES" "$BUSYBOX" "$log/init.cpio"
+boot=(-kernel "$LINUX_KERNEL" -initrd "$log/init.cpio" -append 'console=ttyS0 panic=1')
+guest "$log" ',readonly=on' "$name-$version"
+grep '^TRIM_LINUX_PASS' "$log.txt"
+echo PASS

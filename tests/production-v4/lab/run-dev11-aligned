@@ -1,0 +1,23 @@
+#!/bin/bash
+set -eu
+. ./env
+v=$1
+sys=$D/vm$v
+W=$(cat dev11-dir)
+. "$here/guests.sh"
+here=$root/tests/production-v4
+cd "$W"
+case "$v" in 14.5) prefix=a14; plan=aligned-punch.plan;; 15.2) prefix=a15; plan=aligned-punch-2.plan;; esac
+xfs_db -r -f -c 'agf 18' -c 'p bnolevel cntlevel longest freeblks' -c 'agi 18' -c 'p count freecount' exact > "$v-aligned.before"
+grep -qx 'longest = 4' "$v-aligned.before"
+grep -qx 'freecount = 0' "$v-aligned.before"
+bsd_guest "aligned-$v" "$v-aligned" "$W/build-$v" DONE_ALIGNED exact
+rm -rf "$v-aligned.iso" "$v-aligned.iso-root"
+xfs_repair -n -m 2800 -f exact > "$v-aligned.repair" 2>&1
+xfs_db -r -f -c 'agf 18' -c 'p bnolevel cntlevel longest freeblks' -c 'agi 18' -c 'p count freecount' exact > "$v-aligned.geometry"
+grep -qx 'longest = 2' "$v-aligned.geometry"
+grep -qx 'freecount = 0' "$v-aligned.geometry"
+relative=$(sed -n 's/^AG_RELATIVE_BLOCK=//p' "$plan")
+expected=$(( (18 << 32) + relative * 16 ))
+grep -qx "ALIGNED_CHUNK_PASS $prefix first=$expected count=64" "$v-aligned.txt"
+echo PASS

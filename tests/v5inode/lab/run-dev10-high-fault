@@ -1,0 +1,30 @@
+#!/bin/bash
+set -eu
+version=$1
+case "$version" in 14.5) name=dec;; 15.2) name=bin;; *) exit 2;; esac
+sys=$D/vm$version
+W=$(cat dev10-dir)
+previous=$(cat dev9-dir)
+build=$(cat "$version-fault.out")
+. "$here/guests.sh"
+here=$root/tests/v5inode
+mkdir -p "$W/high-fault"
+cd "$W/high-fault"
+cp --sparse=always "$previous/seed/$name" "$name-$version"
+bsd_guest fault "$version-fault" "$build" DONE_FAULT "$name-$version"
+rm -rf "$version-fault.iso" "$version-fault.iso-root"
+log="$version-linux-replay"
+mkdir "$log"
+cp "$root/tools/recovery_init.py" "$log/recovery_init.py"
+{
+    sed '/^mount -t xfs/,$d' "$root/tools/recovery_init.sh"
+    echo 'touch /XFS_DISPOSABLE_GUEST'
+    cat "$here/replay.sh"
+    printf 'trap - EXIT\npoweroff -f\n'
+} > "$log/recovery_init.sh"
+python3 "$log/recovery_init.py" "$LINUX_MODULES" "$BUSYBOX" "$log/init.cpio"
+boot=(-kernel "$LINUX_KERNEL" -initrd "$log/init.cpio" -append 'console=ttyS0 panic=1')
+guest "$log" '' "$name-$version"
+grep '^HIGH_CREATE_REPLAY_PASS' "$log.txt"
+offline "$name-$version"
+echo PASS

@@ -1,0 +1,70 @@
+#!/bin/bash
+# Native FreeBSD compilation using a small read-only boot ISO. No disk
+# images are attached: source and toolchain are on CD, outputs in tmpfs.
+set -eu
+. ./env
+W=$(cat dev13-dir)
+source_tree=$W/alpha
+v=$1
+case $v in 14.5|15.2) ;; *) exit 2;; esac
+sys=$D/vm$v
+kernel=$D/src$v/usr/src/sys
+cd "$W"
+lab=native-$v
+mkdir "$lab" "$lab/dev" "$lab/tmp"
+ln -s src/sys "$lab/usr-sys"
+cat > "$lab/rc" <<'GUEST'
+#!/bin/sh
+set -eu
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin:/rescue
+trap '/sbin/halt -p' EXIT
+uname -a
+mount -t tmpfs tmpfs /tmp
+cp -R /source /tmp/src
+cd /tmp/src
+make
+[ -s xfs.ko ]
+[ -x newfs_xfs ]
+echo NATIVE_NEWFS_OK
+echo NATIVE_MAKE_OK
+kldload ./xfs.ko
+echo NATIVE_KLDLOAD_OK
+kldunload xfs
+echo NATIVE_KLDUNLOAD_OK
+GUEST
+chmod 755 "$lab/rc"
+# Include the architecture and core header subtrees required by xfs.c,
+# plus the build configuration and native vnode-interface generator.
+grafts=(boot="$sys/boot" boot.config="$sys/boot.config" lib="$sys/lib" libexec="$sys/libexec"
+    rescue="$sys/rescue" bin="$sys/bin" sbin="$sys/sbin" usr/bin="$sys/usr/bin"
+    usr/share="$sys/usr/share" usr/include="$sys/usr/include"
+    usr/sys="$lab/usr-sys" etc/rc="$lab/rc" etc/passwd="$sys/etc/passwd"
+    etc/master.passwd="$sys/etc/master.passwd" etc/group="$sys/etc/group"
+    dev="$lab/dev" tmp="$lab/tmp")
+for directory in sys vm geom bsm net netinet security conf tools kern amd64/include amd64/conf x86/include i386/include contrib/ck/include; do
+    grafts+=("usr/src/sys/$directory=$kernel/$directory")
+done
+# Only shared libraries and the compiler include files are necessary.
+for shared_library in "$sys"/usr/lib/*.so*; do
+    grafts+=("usr/lib/$(basename "$shared_library")=$shared_library")
+done
+for userland_object in "$sys"/usr/lib/crt*.o "$sys"/usr/lib/libc_nonshared.a "$sys"/usr/lib/libcompiler_rt.a; do
+    grafts+=("usr/lib/$(basename "$userland_object")=$userland_object")
+done
+for clang_version in "$sys"/usr/lib/clang/*; do
+    grafts+=("usr/lib/clang/$(basename "$clang_version")/include=$clang_version/include")
+done
+# Keep the repair port (unrelated userspace sources) out of the boot CD.
+mkdir "$lab/source"
+cp "$source_tree"/src/{Makefile,*.c,*.inc} "$lab/source/"
+grafts+=(source="$lab/source")
+genisoimage -quiet -R -b boot/cdboot -no-emul-boot -graft-points -o "$lab.iso" "${grafts[@]}"
+timeout 480 qemu-system-x86_64 -accel tcg,tb-size=16 -vga none -display none -serial stdio \
+   -m "${XFS_NATIVE_MEMORY:-640}" -cpu max -nic none -no-reboot -boot d -cdrom "$lab.iso" > "$lab.raw" 2>&1
+tr -d '\r' < "$lab.raw" > "$lab.txt"
+grep '^NATIVE_MAKE_OK' "$lab.txt"
+grep '^NATIVE_NEWFS_OK' "$lab.txt"
+grep '^NATIVE_KLDLOAD_OK' "$lab.txt"
+grep '^NATIVE_KLDUNLOAD_OK' "$lab.txt"
+rm -rf "$lab.iso" "$lab"
+echo PASS

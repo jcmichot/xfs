@@ -1,0 +1,62 @@
+diff -ruN a/src/v4orphan.inc b/src/v4orphan.inc
+--- a/src/v4orphan.inc	2027-01-01 21:38:36.025099000 +0100
++++ b/src/v4orphan.inc	2027-01-01 21:38:36.162007094 +0100
+@@ -249,6 +249,12 @@
+ 		error = v4_release_inode(&transaction, node->ino);
+ 	if (!error) {
+ 		v4_clear_retired_inode(fs, inode);
++#ifdef XFS_FAULT_INJECTION
++		if (fs->stop_orphan_retirement) {
++			printf("xfs: testing final orphan-chain transaction\n");
++			fs->stop_after = true;
++		}
++#endif
+ 		error = v4_commit(&transaction);
+ 	}
+ 	if (!error) {
+diff -ruN a/src/v5orphan.inc b/src/v5orphan.inc
+--- a/src/v5orphan.inc	2027-01-01 21:38:36.038153798 +0100
++++ b/src/v5orphan.inc	2027-01-01 21:38:36.162113424 +0100
+@@ -284,6 +284,12 @@
+ 		error = ENOSPC;
+ 		goto out;
+ 	}
++	#ifdef XFS_FAULT_INJECTION
++	if (fs->stop_orphan_retirement) {
++		printf("xfs: testing final orphan-chain transaction\n");
++		fs->stop_after = true;
++	}
++#endif
+ 	error = finish_transaction(fs, h, p, tid, regions);
+ 	if (error)
+ 		goto failed;
+diff -ruN a/src/xfs.c b/src/xfs.c
+--- a/src/xfs.c	2027-01-01 21:38:36.015174129 +0100
++++ b/src/xfs.c	2027-01-01 21:39:36.858568042 +0100
+@@ -99,6 +99,9 @@
+ 	uint64_t logbase;
+ 	bool logged;
+ 	int stop_after, cachelarge;
++#ifdef XFS_FAULT_INJECTION
++	bool stop_orphan_retirement;
++#endif
+ 	bool recovercore, recoverlayout, recoverlinux;
+ 	const uint8_t *replay, *chain, *decoded, *replay_summary;
+ 	unsigned chain_bytes, decoded_bytes, chain_ops;
+@@ -1047,7 +1050,7 @@
+ 	static const char *opts[] = {"from", "v4write", "cachelarge",
+ 				     "recovercore", "recoverlayout", "recoverlinux",
+ #ifdef XFS_FAULT_INJECTION
+-				     "stopcommit",
++				     "stopcommit", "stoporphan",
+ #endif
+ 				     NULL};
+ 	struct nameidata nd;
+@@ -1092,6 +1095,7 @@
+ 	fs->cachelarge = !vfs_getopt(mp->mnt_optnew, "cachelarge", NULL, NULL);
+ #ifdef XFS_FAULT_INJECTION
+ 	fs->stop_after = !vfs_getopt(mp->mnt_optnew, "stopcommit", NULL, NULL);
++	fs->stop_orphan_retirement = !vfs_getopt(mp->mnt_optnew, "stoporphan", NULL, NULL);
+ #endif
+ 	sx_init(&fs->inode_lock, "xfs inode updates");
+ 	fs->cache = malloc(sizeof(*fs->cache), M_XRO, M_WAITOK | M_ZERO);

@@ -1,0 +1,47 @@
+#!/bin/bash
+# Validate the merged dev12.3 metadata changes on a separate disposable
+# image. The test binary uses the same root-only workload as dev12.3.
+set -eu
+. ./env
+W=$(cat dev13-dir)
+root=$W/alpha
+. "$root/tests/freespace/guests.sh"
+guest() {
+    local log=$1 mode=$2 file
+    shift 2
+    local drives=()
+    for file in "$@"; do
+        [[ $file =~ ^[a-z0-9.-]+$ && -f $file && ! -L $file ]] || exit 10
+        drives+=(-drive "file=$file,if=virtio,format=raw$mode")
+    done
+    timeout 480 qemu-system-x86_64 -accel tcg,tb-size=8 -vga none -display none \
+        -serial stdio -m "${XFS_GUEST_MEMORY:-192}" -cpu max -nic none -no-reboot \
+        "${boot[@]}" "${drives[@]}" >"$log.raw" 2>&1
+    tr -d '\r' <"$log.raw" >"$log.txt"
+}
+. "$root/tests/v4trim/lab/graft-guest"
+cd "$W"
+for v in ${XFS_TEST_VERSIONS:-14.5 15.2}; do
+    sys=$D/vm$v
+    base=$(cat "$W/build-$v.out")
+    build=$W/metadata-$v-build
+    mkdir "$build"
+    for file in xfs.ko newfs_xfs dir2 span; do ln -s "$base/$file" "$build/$file"; done
+    clang-19 -target "x86_64-unknown-freebsd$v" --sysroot="$sys" \
+        -Wall -Wextra -Werror -O2 -c "$root/tests/dev12.3/metadata.c" -o "$build/metadata.o"
+    ld.lld-19 -o "$build/exercise" --dynamic-linker /libexec/ld-elf.so.1 \
+        "$sys/usr/lib/crt1.o" "$sys/usr/lib/crti.o" "$build/metadata.o" \
+        "$sys/lib/libc.so.7" "$sys/usr/lib/libc_nonshared.a" "$sys/usr/lib/crtn.o"
+    image=metadata-$v
+    test ! -e "$image"
+    truncate -s 512M "$image"
+    here=$W
+    sed 's|/metadata |/exercise |g' "$root/tests/dev12.3/guest.sh" > "$image.sh"
+    bsd_guest "$image" "$image-guest" "$build" DONE_METADATA "$image"
+    xfs_repair -n -m 256 -f "$image" > "$image.repair" 2>&1
+    xfs_db -r -f -c 'sb 0' -c 'p icount ifree fdblocks' -c 'path /file' \
+        -c 'p core.mode core.uid core.gid' "$image" > "$image.meta"
+    awk '/^icount = /{count=$3}/^ifree = /{free=$3}END{exit !(count-free==70)}' "$image.meta"
+    rm -rf "$image-guest.iso" "$image-guest.iso-root"
+    echo PASS "$v"
+done

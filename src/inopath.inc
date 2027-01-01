@@ -92,6 +92,7 @@ static int inode_make_room(struct volume *fs, struct inode_pair *pair,
 	unsigned height = be32dec(agi + 24), level = height - 1;
 	unsigned disk[2] = {3, 4}, parent_disk[2] = {0};
 	uint8_t *old[2] = {NULL, NULL}, *up[2] = {NULL, NULL};
+	struct ranges ranges __attribute__((cleanup(ranges_cleanup))) = {0};
 	int error = EIO;
 	for (; level; level--) {
 		for (unsigned i = 0; i < 2; i++) {
@@ -143,18 +144,16 @@ static int inode_make_room(struct volume *fs, struct inode_pair *pair,
 	uint8_t *a = (c->base ? c->other : c->ag) + 512;
 	if (!valid_crc(a, 512, 216) || be32dec(a) != 0x58414746 ||
 	    be32dec(a + 8) != pair->agno || be32dec(a + 12) != pair->length ||
-	    memcmp(a + 64, fs->uuid, 16) || be32dec(a + 16) != 1 ||
-	    be32dec(a + 20) != 2 || be32dec(a + 24) != 5 ||
+	    memcmp(a + 64, fs->uuid, 16) || !agf_roots(c, a, pair->length) ||
 	    be32dec(a + 28) != 1 || be32dec(a + 32) != 1 || !be32dec(a + 36) ||
-	    read_block(fs, pair->base + 1, &c->bno) ||
-	    read_block(fs, pair->base + 2, &c->cnt) ||
-	    read_block(fs, pair->base + 5, &c->rmap) ||
-	    !leaf_ok(fs, c->bno, pair->base + 1, 0x41423342) ||
-	    !leaf_ok(fs, c->cnt, pair->base + 2, 0x41423343))
+	    read_block(fs, pair->base + bno_root_block(c), &c->bno) ||
+	    read_block(fs, pair->base + cnt_root_block(c), &c->cnt) ||
+	    read_block(fs, pair->base + rmap_root_block(c), &c->rmap) ||
+	    !leaf_ok(fs, c->bno, pair->base + bno_root_block(c), 0x41423342) ||
+	    !leaf_ok(fs, c->cnt, pair->base + cnt_root_block(c), 0x41423343))
 		goto done;
 	if (rm_stage(fs, c, a))
 		goto done;
-	struct ranges ranges = {0};
 	if (read_ranges(c, a, &ranges, pair->length))
 		goto done;
 	struct interval *tail = ranges.item + ranges.count - 1;

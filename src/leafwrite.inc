@@ -6,6 +6,11 @@ struct leaf_image {
 	struct da_buffer extra[10];
 	unsigned used, compact_db;
 	bool node;
+	/* Only a same-parent rename can temporarily leave its source page
+	 * empty: the new name is inserted into that private image. */
+	bool defer_leaf1_refill;
+	/* The donor refill must not move an existing rename destination. */
+	struct componentname *avoid_name;
 	uint8_t *page;
 	uint64_t disk;
 	unsigned count, db, pages;
@@ -45,10 +50,20 @@ static int leaf_add(struct block_image *b, struct leaf_image *leaf,
 
 #include "nodewrite.inc"
 #include "large.inc"
+#include "leafreclaim.inc"
+/* A directory with holes no longer meets the dense editor's layout
+ * invariant, even after its BMAP has collapsed into the inline fork. */
+static bool sparse_node_dir(struct node *n, const uint8_t *root)
+{
+	return large_dir(n) || be16dec(root + 58) != 1 ||
+	    be64dec(n->data + 64) != n->size / BS + be16dec(root + 56) +
+		2 + (n->data[5] == BTREE);
+}
+
 static int leaf_edit(struct volume *fs, struct node *parent, uint8_t *dir,
 		     struct block_image *b, struct leaf_image *leaf,
 		     struct changes *c, struct componentname *cn, uint64_t ino,
-		     bool directory, bool deleting)
+		     unsigned type, bool deleting)
 {
 	bool converting = parent->count == 1;
 	uint8_t *old = NULL;
@@ -79,6 +94,7 @@ static int leaf_edit(struct volume *fs, struct node *parent, uint8_t *dir,
 		end -= 8 + nr * 8;
 		expected = nr - stale;
 		uint8_t *updated;
+		c->directory_page = true;
 		c->shrink = false;
 		c->hole = true;
 		c->logical = DA_ROOT;
@@ -105,16 +121,15 @@ static int leaf_edit(struct volume *fs, struct node *parent, uint8_t *dir,
 			    memcmp(p + 32, fs->uuid, 16) ||
 			    be64dec(p + 48) != parent->ino)
 				return EIO;
-			if (large_dir(parent))
-				return directory
-					   ? EOPNOTSUPP
-					   : large_edit(fs, parent, b, leaf, cn,
-							NULL, ino, deleting);
-			if (deleting)
-				return da_modify(fs, parent, b, leaf, cn, NULL,
-						 ino, directory);
+			/* Deletion must keep every mapped data page nonempty,
+			 * including after a BMAP collapses to a dense inline
+			 * extent fork. The dense editor cannot reclaim a
+			 * singleton in its namespace transaction. */
+			if (deleting || sparse_node_dir(parent, p))
+				return large_edit(fs, parent, b, leaf, cn,
+				    NULL, ino, type, deleting);
 			return da_insert(fs, parent, dir, c, b, leaf, cn, ino,
-					 directory);
+					 type);
 		}
 		if (large_dir(parent) || parent->data[5] != EXTENTS ||
 		    be64dec(dir + 64) != pages + 1 ||
@@ -188,6 +203,7 @@ static int leaf_edit(struct volume *fs, struct node *parent, uint8_t *dir,
 			    64 + 8 * (leaf->count + 1) >
 				BS - 4 - 2 * (pages + 1))
 				return ENOSPC;
+			c->directory_page = true;
 			c->shrink = false;
 			c->hole = true;
 			c->logical = db;
@@ -255,7 +271,7 @@ static int leaf_edit(struct volume *fs, struct node *parent, uint8_t *dir,
 			if (r[8] == cn->cn_namelen &&
 			    !memcmp(r + 9, cn->cn_nameptr, r[8])) {
 				if (!deleting || found || be64dec(r) != ino ||
-				    r[9 + r[8]] != (directory ? 2 : 1))
+				    r[9 + r[8]] != (type))
 					goto out;
 				found = true;
 			} else if ((e = leaf_add(b, leaf, be64dec(r), r + 9,
@@ -269,7 +285,7 @@ static int leaf_edit(struct volume *fs, struct node *parent, uint8_t *dir,
 		goto out;
 	if (!deleting &&
 	    (e = leaf_add(b, leaf, ino, (const uint8_t *)cn->cn_nameptr,
-			  cn->cn_namelen, directory ? 2 : 1)))
+			  cn->cn_namelen, type)))
 		goto out;
 	unsigned left = BS - b->pos;
 	if (left) {
@@ -283,6 +299,8 @@ static int leaf_edit(struct volume *fs, struct node *parent, uint8_t *dir,
 	be16enc(p + BS - 4 - 2 * (pages - db), left);
 	be32enc(p + BS - 4, pages);
 	e = 0;
+	if (deleting && db && left == BS - 64 && !leaf->defer_leaf1_refill)
+		e = leaf1_refill(fs, parent, b, leaf);
 	if (!deleting && !c->ag && leaf->count >= 460)
 		e = da_promote(fs, parent, dir, c, leaf);
 out:

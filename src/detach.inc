@@ -7,9 +7,11 @@ detach_record(struct vnode *vp, unsigned index)
 {
 	struct volume *fs = VOL(vp);
 	struct node *n = NODE(vp);
-	uint64_t value = be64dec(n->data + CORE + index * 16 + 8),
-		 disk = value >> 21;
-	unsigned len = value & 0x1fffff;
+	const uint8_t *record = n->data + CORE + index * 16;
+	uint64_t disk;
+	if (extent_physical(fs, record, &disk))
+		return EIO;
+	unsigned len = be64dec(record + 8) & 0x1fffff;
 	int e = xw_drain(vp, true);
 	if (e)
 		return e;
@@ -55,7 +57,9 @@ unshare_file(struct vnode *vp)
 	for (unsigned i = 0; i < n->count; i++) {
 		const uint8_t *p = n->data + CORE + 16 * i;
 		uint64_t key = be64dec(p), value = be64dec(p + 8);
-		uint64_t disk = value >> 21, len = value & 0x1fffff;
+		uint64_t disk, len = value & 0x1fffff;
+		if (extent_physical(fs, p, &disk))
+			return EIO;
 		if ((key >> 63) || (key & 511) || (key >> 9) < end || !len ||
 		    len > 256 || !disk || disk >= fs->blocks ||
 		    len > fs->blocks - disk ||

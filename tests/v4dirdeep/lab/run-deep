@@ -1,0 +1,34 @@
+#!/bin/bash
+set -eu
+. ./env
+W=$(cat dev12-dir)
+. "$here/guests.sh"
+v=$1; image=$2; group=$3; shift_count=$4; seed_files=$5; added=$6; seed_length=$7; new_length=$8; enumerate=${9:-no}
+sys=$D/vm$v
+build=$(cat "$W/build-$v.out")
+log="$image-$v"
+if [[ $enumerate = yes ]]; then enum_command="/exercise enumerate seed $group $shift_count $seed_files $seed_length"; else enum_command=":"; fi
+case $v in 14.5) prefix=a14;;15.2) prefix=a15;;*) exit 2;;esac
+here=$W
+cat > "$W/$log.sh" <<GUEST
+#!/bin/sh
+set -eu
+test -f /XFS_DISPOSABLE_GUEST
+export PATH=/bin:/sbin:/rescue
+kldload /xfs.ko
+mount -t xfs -o rw,v4write /dev/vtbd0 /mnt
+/exercise sample seed $group $shift_count $seed_files $seed_length
+/exercise write $prefix $group $shift_count $added $new_length
+umount /mnt
+mount -t xfs -o ro /dev/vtbd0 /mnt
+/exercise read $prefix $group $shift_count $added $new_length
+$enum_command
+umount /mnt
+echo DONE_DEEP
+GUEST
+cd "$W"
+bsd_guest "$log" "$log" "$build" DONE_DEEP "$image"
+rm -rf "$log.iso" "$log.iso-root"
+xfs_repair -n -m 2800 -f "$image" >"$log.repair" 2>&1
+xfs_db -r -f -c "path /d$group" -c 'p core.size core.nblocks core.nextents' -c 'p u.bmbt.level u.bmbt.numrecs' -c 'dblock 8388608' -c 'p nhdr.count nhdr.level' "$image" >"$log.geometry"
+echo PASS

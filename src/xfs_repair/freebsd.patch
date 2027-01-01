@@ -1,0 +1,1079 @@
+--- a/include/xfs.h
++++ b/include/xfs.h
+@@ -7,6 +7,8 @@
+ 
+ #if defined(__linux__)
+ #include <xfs/linux.h>
++#elif defined(__FreeBSD__)
++#include <xfs/freebsd.h>
+ #else
+ # error unknown platform... have fun porting!
+ #endif
+--- a/include/freebsd.h
++++ b/include/freebsd.h
+@@ -0,0 +1,287 @@
++// SPDX-License-Identifier: LGPL-2.1
++/*
++ * Copyright (c) 2004-2005 Silicon Graphics, Inc.  All Rights Reserved.
++ */
++#ifndef __XFS_FREEBSD_H__
++#define __XFS_FREEBSD_H__
++
++/*
++ * Reminder: anything added to this file will be compiled into downstream
++ * userspace projects!
++ */
++
++#include <sys/types.h>
++#include <sys/mount.h>
++#include <sys/ioctl.h>
++#include <sys/param.h>
++#include <sys/stat.h>
++#include <sys/mman.h>
++#include <sys/endian.h>
++#ifndef __BYTE_ORDER
++#define __BYTE_ORDER _BYTE_ORDER
++#define __BIG_ENDIAN _BIG_ENDIAN
++#define __LITTLE_ENDIAN _LITTLE_ENDIAN
++#endif
++#include <sys/disk.h>
++#include <inttypes.h>
++#include <stdlib.h>
++#include <string.h>
++#include <getopt.h>
++#include <errno.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <signal.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <assert.h>
++#include <ctype.h>
++#include <asm/types.h>
++#include <mntent.h>
++#undef PAGE_SHIFT
++#undef PAGE_SIZE
++#ifndef __bitwise
++#define __bitwise
++#endif
++#ifndef __force
++#define __force
++#endif
++#ifndef ENOSR
++#define ENOSR ENOBUFS
++#endif
++
++/* XFS stores UUID bytes in network order, not a BSD uuid_t structure. */
++typedef unsigned char xfs_uuid_bytes[16];
++#define uuid_t xfs_uuid_bytes
++typedef off_t loff_t;
++typedef long __kernel_long_t;
++#define EFSCORRUPTED EINTEGRITY
++#define EFSBADCRC EBADMSG
++#ifndef ENODATA
++#define ENODATA ENOATTR
++#endif
++
++#define FALLOC_FL_KEEP_SIZE 0x01
++#define FALLOC_FL_PUNCH_HOLE 0x02
++#define FALLOC_FL_ZERO_RANGE 0x10
++int xfs_fallocate(int, int, off_t, off_t);
++#define fallocate xfs_fallocate
++static inline void *memalign(size_t align, size_t size)
++{
++    void *p = NULL;
++    int err = posix_memalign(&p, align, size);
++    if (err) errno = err;
++    return p;
++}
++static __inline__ int xfsctl(const char *path, int fd, int cmd, void *p)
++{
++	return ioctl(fd, cmd, p);
++}
++
++/*
++ * platform_test_xfs_*() implies that xfsctl will succeed on the file;
++ * on Linux, at least, special files don't get xfs file ops,
++ * so return 0 for those
++ */
++
++static __inline__ int platform_test_xfs_fd(int fd)
++{
++	struct statfs statfsbuf;
++	struct stat statbuf;
++
++	if (fstatfs(fd, &statfsbuf) < 0)
++		return 0;
++	if (fstat(fd, &statbuf) < 0)
++		return 0;
++	if (!S_ISREG(statbuf.st_mode) && !S_ISDIR(statbuf.st_mode))
++		return 0;
++	return strcmp(statfsbuf.f_fstypename, "xfs") == 0;
++}
++
++static __inline__ int platform_test_xfs_path(const char *path)
++{
++	struct statfs statfsbuf;
++	struct stat statbuf;
++
++	if (statfs(path, &statfsbuf) < 0)
++		return 0;
++	if (stat(path, &statbuf) < 0)
++		return 0;
++	if (!S_ISREG(statbuf.st_mode) && !S_ISDIR(statbuf.st_mode))
++		return 0;
++	return (strcmp(statfsbuf.f_fstypename, "xfs") == 0);	/* XFSB */
++}
++
++static __inline__ int platform_fstatfs(int fd, struct statfs *buf)
++{
++	return fstatfs(fd, buf);
++}
++
++static __inline__ void platform_getoptreset(void)
++{
++	extern int optind;
++	optind = 1;
++	optreset = 1;
++}
++
++static __inline__ int platform_uuid_compare(uuid_t *uu1, uuid_t *uu2)
++{
++	return memcmp(*uu1, *uu2, 16);
++}
++
++static __inline__ void platform_uuid_unparse(uuid_t *uu, char *buffer)
++{
++	const unsigned char *p = *uu;
++    snprintf(buffer, 37,
++        "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
++        p[0],p[1],p[2],p[3],p[4],p[5],p[6],p[7],
++        p[8],p[9],p[10],p[11],p[12],p[13],p[14],p[15]);
++}
++
++static __inline__ int platform_uuid_parse(const char *buffer, uuid_t *uu)
++{
++	unsigned char tmp[16];
++    const char *hex = "0123456789abcdef";
++    size_t j = 0;
++    if (strlen(buffer) != 36) return -1;
++    for (size_t i = 0; i < 16; i++) {
++        if (i == 4 || i == 6 || i == 8 || i == 10)
++            if (buffer[j++] != '-') return -1;
++        const char *hi = strchr(hex, tolower((unsigned char)buffer[j++]));
++        const char *lo = strchr(hex, tolower((unsigned char)buffer[j++]));
++        if (!hi || !lo) return -1;
++        tmp[i] = ((hi - hex) << 4) | (lo - hex);
++    }
++    memcpy(*uu, tmp, 16);
++    return 0;
++}
++
++static __inline__ int platform_uuid_is_null(uuid_t *uu)
++{
++	static const unsigned char zero[16];
++    return memcmp(*uu, zero, 16) == 0;
++}
++
++static __inline__ void platform_uuid_generate(uuid_t *uu)
++{
++	arc4random_buf(*uu, 16);
++    (*uu)[6] = ((*uu)[6] & 15) | 0x40;
++    (*uu)[8] = ((*uu)[8] & 63) | 0x80;
++}
++
++static __inline__ void platform_uuid_clear(uuid_t *uu)
++{
++	memset(*uu, 0, 16);
++}
++
++static __inline__ void platform_uuid_copy(uuid_t *dst, uuid_t *src)
++{
++	memcpy(*dst, *src, 16);
++}
++
++static inline int platform_discard_blocks(int fd, uint64_t start, uint64_t len)
++{
++    /* Not supported by the initial regular-image port. */
++    return EOPNOTSUPP;
++}
++
++typedef off_t		xfs_off_t;
++typedef uint64_t	xfs_ino_t;
++typedef uint32_t	xfs_dev_t;
++typedef int64_t		xfs_daddr_t;
++typedef __u32		xfs_nlink_t;
++
++/**
++ * Abstraction of mountpoints.
++ */
++struct mntent_cursor {
++	FILE *mtabp;
++};
++
++static inline int platform_mntent_open(struct mntent_cursor * cursor, char *mtab)
++{
++	cursor->mtabp = setmntent(mtab, "r");
++	if (!cursor->mtabp) {
++		fprintf(stderr, "Error: cannot read %s\n", mtab);
++		return 1;
++	}
++	return 0;
++}
++
++static inline struct mntent * platform_mntent_next(struct mntent_cursor * cursor)
++{
++	return getmntent(cursor->mtabp);
++}
++
++static inline void platform_mntent_close(struct mntent_cursor * cursor)
++{
++	endmntent(cursor->mtabp);
++}
++
++/*
++ * Use SIGKILL to simulate an immediate program crash, without a chance to run
++ * atexit handlers.
++ */
++static inline void
++platform_crash(void)
++{
++	kill(getpid(), SIGKILL);
++	assert(0);
++}
++
++/*
++ * Check whether we have to define FS_IOC_FS[GS]ETXATTR ourselves. These
++ * are a copy of the definitions moved to linux/uapi/fs.h in the 4.5 kernel,
++ * so this is purely for supporting builds against old kernel headers.
++ */
++#if !defined FS_IOC_FSGETXATTR || defined OVERRIDE_SYSTEM_FSXATTR
++struct fsxattr {
++	__u32		fsx_xflags;	/* xflags field value (get/set) */
++	__u32		fsx_extsize;	/* extsize field value (get/set)*/
++	__u32		fsx_nextents;	/* nextents field value (get)	*/
++	__u32		fsx_projid;	/* project identifier (get/set) */
++	__u32		fsx_cowextsize;	/* cow extsize field value (get/set) */
++	unsigned char	fsx_pad[8];
++};
++#endif
++
++#ifndef FS_IOC_FSGETXATTR
++/*
++ * Flags for the fsx_xflags field
++ */
++#define FS_XFLAG_REALTIME	0x00000001	/* data in realtime volume */
++#define FS_XFLAG_PREALLOC	0x00000002	/* preallocated file extents */
++#define FS_XFLAG_IMMUTABLE	0x00000008	/* file cannot be modified */
++#define FS_XFLAG_APPEND		0x00000010	/* all writes append */
++#define FS_XFLAG_SYNC		0x00000020	/* all writes synchronous */
++#define FS_XFLAG_NOATIME	0x00000040	/* do not update access time */
++#define FS_XFLAG_NODUMP		0x00000080	/* do not include in backups */
++#define FS_XFLAG_RTINHERIT	0x00000100	/* create with rt bit set */
++#define FS_XFLAG_PROJINHERIT	0x00000200	/* create with parents projid */
++#define FS_XFLAG_NOSYMLINKS	0x00000400	/* disallow symlink creation */
++#define FS_XFLAG_EXTSIZE	0x00000800	/* extent size allocator hint */
++#define FS_XFLAG_EXTSZINHERIT	0x00001000	/* inherit inode extent size */
++#define FS_XFLAG_NODEFRAG	0x00002000	/* do not defragment */
++#define FS_XFLAG_FILESTREAM	0x00004000	/* use filestream allocator */
++#define FS_XFLAG_DAX		0x00008000	/* use DAX for IO */
++#define FS_XFLAG_HASATTR	0x80000000	/* no DIFLAG for this	*/
++
++#define FS_IOC_FSGETXATTR     _IOR ('X', 31, struct fsxattr)
++#define FS_IOC_FSSETXATTR     _IOW ('X', 32, struct fsxattr)
++
++#endif
++
++#ifndef FS_XFLAG_COWEXTSIZE
++#define FS_XFLAG_COWEXTSIZE	0x00010000	/* CoW extent size allocator hint */
++#endif
++
++/* Atomic Write */
++#ifndef RWF_ATOMIC
++#define RWF_ATOMIC	((__kernel_rwf_t)0x00000040)
++#endif
++
++/*
++ * Reminder: anything added to this file will be compiled into downstream
++ * userspace projects!
++ */
++
++#endif	/* __XFS_FREEBSD_H__ */
+--- a/include/bitops.h
++++ b/include/bitops.h
+@@ -6,6 +6,7 @@
+  * fls: find last bit set.
+  */
+ 
++#ifndef __FreeBSD__
+ static inline int fls(int x)
+ {
+ 	int r = 32;
+@@ -34,6 +35,7 @@
+ 	return r;
+ }
+ 
++#endif
+ static inline int fls64(__u64 x)
+ {
+ 	__u32 h = x >> 32;
+--- a/include/xfs_arch.h
++++ b/include/xfs_arch.h
+@@ -5,6 +5,14 @@
+  */
+ #ifndef __XFS_ARCH_H__
+ #define __XFS_ARCH_H__
++#ifdef __FreeBSD__
++#include <sys/endian.h>
++#ifndef __BYTE_ORDER
++#define __BYTE_ORDER _BYTE_ORDER
++#define __BIG_ENDIAN _BIG_ENDIAN
++#define __LITTLE_ENDIAN _LITTLE_ENDIAN
++#endif
++#endif
+ 
+ #if __BYTE_ORDER == __BIG_ENDIAN
+ #define	XFS_NATIVE_HOST	1
+--- a/libxfs/xfile.c
++++ b/libxfs/xfile.c
+@@ -6,7 +6,9 @@
+ #include "libxfs_priv.h"
+ #include "libxfs.h"
+ #include "libxfs/xfile.h"
++#ifndef __FreeBSD__
+ #include <linux/memfd.h>
++#endif
+ #include <sys/mman.h>
+ #ifndef HAVE_MEMFD_CREATE
+ #include <sys/syscall.h>
+@@ -69,6 +71,11 @@
+ 	 * causes -EINVAL on old kernels, so fall back to omitting it so that
+ 	 * new xfs_repair can run on an older recovery cd kernel.
+ 	 */
++#ifdef __FreeBSD__
++    fd = shm_open(SHM_ANON, O_RDWR | O_CLOEXEC, 0600);
++    if (fd >= 0)
++        goto got_fd;
++#else
+ 	fd = memfd_create(description, MFD_CLOEXEC | MFD_NOEXEC_SEAL);
+ 	if (fd >= 0)
+ 		goto got_fd;
+@@ -96,6 +103,8 @@
+ 	if (fd >= 0)
+ 		goto got_fd;
+ 
++#endif
++
+ 	if (!errno)
+ 		errno = EOPNOTSUPP;
+ 	return -1;
+--- a/libxfs/init.c
++++ b/libxfs/init.c
+@@ -83,6 +83,8 @@
+ 		perror(dev->name);
+ 		return 0;
+ 	}
++
++
+ 	if (!(xi->flags & LIBXFS_ISREADONLY) &&
+ 	    !(xi->flags & LIBXFS_ISINACTIVE) &&
+ 	    platform_check_ismounted(dev->name, dev->name, NULL, 1))
+@@ -108,14 +110,32 @@
+ 
+ 	if (!dev->name)
+ 		return true;
++#ifndef __FreeBSD__
+ 	if (!dev->isfile && !check_open(xi, dev))
+ 		return false;
++#endif
+ 
+ 	if (xi->flags & LIBXFS_ISREADONLY)
+ 		flags = O_RDONLY;
+ 	else
+ 		flags = O_RDWR;
+ 
++#ifdef __FreeBSD__
++    if (!dev->isfile) {
++        if (dev->create) {
++            fprintf(stderr, "%s: cannot create or truncate a GEOM provider\n", dev->name);
++            exit(1);
++        }
++        dev->fd = platform_geom_open(dev->name,
++            !(xi->flags & LIBXFS_ISREADONLY));
++        if (dev->fd < 0) {
++            fprintf(stderr, "%s: GEOM open refused: %s\n",
++                dev->name, strerror(errno));
++            exit(1);
++        }
++        goto opened;
++    }
++#endif
+ 	if (dev->create) {
+ 		flags |= O_CREAT | O_TRUNC;
+ 	} else {
+@@ -126,6 +146,14 @@
+ 	}
+ 
+ retry:
++#ifdef __FreeBSD__
++    if (!dev->isfile || (flags & (O_CREAT | O_TRUNC)) ||
++        lstat(dev->name, &statb) != 0 || !S_ISREG(statb.st_mode)) {
++        fprintf(stderr, "%s: only offline regular images\n", dev->name);
++        exit(1);
++    }
++    flags |= O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
++#endif
+ 	dev->fd = open(dev->name, flags, 0666);
+ 	if (dev->fd < 0) {
+ 		if (errno == EINVAL && (flags & O_DIRECT)) {
+@@ -137,12 +165,29 @@
+ 		exit(1);
+ 	}
+ 
++#ifdef __FreeBSD__
++opened:
++#endif
+ 	if (fstat(dev->fd, &statb) < 0) {
+ 		fprintf(stderr, _("%s: cannot stat %s: %s\n"),
+ 			progname, dev->name, strerror(errno));
+ 		exit(1);
+ 	}
+ 
++#ifdef __FreeBSD__
++    if (dev->isfile) {
++        if (!S_ISREG(statb.st_mode) ||
++            flock(dev->fd, (xi->flags & LIBXFS_ISREADONLY ?
++                LOCK_SH : LOCK_EX) | LOCK_NB)) {
++            fprintf(stderr, "%s: not a regular image or unable to lock\n", dev->name);
++            exit(1);
++        }
++    } else if (!S_ISCHR(statb.st_mode)) {
++        fprintf(stderr, "%s: not a character device\n", dev->name);
++        exit(1);
++    }
++#endif
++
+ 	if (!(xi->flags & LIBXFS_ISREADONLY) &&
+ 	    xi->setblksize &&
+ 	    (statb.st_mode & S_IFMT) == S_IFBLK) {
+--- a/libxfs/topology.c
++++ b/libxfs/topology.c
+@@ -6,7 +6,9 @@
+ 
+ #include "libxfs_priv.h"
+ #include "libxcmd.h"
++#ifndef __FreeBSD__
+ #include <blkid/blkid.h>
++#endif
+ #include "xfs_multidisk.h"
+ #include "libfrog/platform.h"
+ 
+@@ -129,6 +131,17 @@
+ 	*rgcount = rblocks / blocks + (rblocks % blocks != 0);
+ }
+ 
++#ifdef __FreeBSD__
++/* Use the opened provider geometry. Never reopen the path. */
++void
++get_topology(struct libxfs_init *xi, struct fs_topology *ft,
++             int force_overwrite)
++{
++    memset(ft, 0, sizeof(*ft));
++    ft->data.logical_sector_size = ft->data.physical_sector_size =
++        xi->data.bsize ? xi->data.bsize : BBSIZE;
++}
++#else
+ /*
+  * Check for existing filesystem or partition table on device.
+  * Returns:
+@@ -336,3 +349,5 @@
+ 	get_device_topology(&xi->rt, &ft->rt, force_overwrite);
+ 	get_device_topology(&xi->log, &ft->log, force_overwrite);
+ }
++
++#endif
+--- a/libxfs/rdwr.c
++++ b/libxfs/rdwr.c
+@@ -102,6 +102,9 @@
+ 	end_offset = LIBXFS_BBTOOFF64(start + len) - start_offset;
+ 	for (offset = 0; offset < end_offset; ) {
+ 		bytes = min((ssize_t)(end_offset - offset), zsize);
++#ifdef __FreeBSD__
++        platform_geom_guard(fd, true);
++#endif
+ 		if ((bytes = write(fd, z, bytes)) < 0) {
+ 			fprintf(stderr, _("%s: %s write failed: %s\n"),
+ 				progname, __FUNCTION__, strerror(errno));
+@@ -816,6 +819,9 @@
+ {
+ 	int	sts;
+ 
++#ifdef __FreeBSD__
++    platform_geom_guard(fd, true);
++#endif
+ 	sts = pwrite(fd, buf, len, offset);
+ 	if (sts < 0) {
+ 		int error = errno;
+--- a/libfrog/platform.h
++++ b/libfrog/platform.h
+@@ -21,4 +21,9 @@
+ 
+ void platform_findsizes(char *path, int fd, long long *sz, int *bsz);
+ 
++#ifdef __FreeBSD__
++int platform_geom_open(const char *path, bool writable);
++void platform_geom_guard(int fd, bool writing);
++#endif
++
+ #endif /* __LIBFROG_PLATFORM_H__ */
+--- a/libfrog/freebsd.c
++++ b/libfrog/freebsd.c
+@@ -0,0 +1,399 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* Native FreeBSD regular-image and offline GEOM backend. */
++#include "platform_defs.h"
++#include "xfs.h"
++#include "libfrog/platform.h"
++#include <sys/sysctl.h>
++#include <libgeom.h>
++#include <pthread.h>
++
++extern char *progname;
++
++/*
++ * GEOM DEV does not implement O_EXCL as an exclusive access reservation.
++ * Inspect live provider/consumer counts before and after opening and before
++ * each physical write. This is intentionally conservative, not a substitute
++ * for administrative exclusion of all other raw consumers.
++ *
++ * Only one data provider is supported by this alpha. External log/realtime
++ * devices are rejected by the repair frontend.
++ */
++struct geom_target {
++    int fd;
++    dev_t rdev;
++    off_t size;
++    unsigned sector;
++    bool writable;
++    char name[MAXPATHLEN];
++};
++static struct geom_target target = {.fd = -1};
++static pthread_mutex_t geom_guard_lock = PTHREAD_MUTEX_INITIALIZER;
++static unsigned device_alignment;
++
++static bool
++geom_mode(const char *mode, unsigned r, unsigned w, unsigned e)
++{
++    char expected[64];
++
++    snprintf(expected, sizeof(expected), "r%uw%ue%u", r, w, e);
++    return mode && strcmp(mode, expected) == 0;
++}
++
++/* Return the data-provider geometry and its canonical GEOM name. */
++static int
++geom_identify(int fd, struct geom_target *id)
++{
++    struct stat st;
++
++    if (fstat(fd, &st) < 0)
++        return -1;
++    if (!S_ISCHR(st.st_mode)) {
++        errno = ENOTTY;
++        return -1;
++    }
++    id->rdev = st.st_rdev;
++    memset(id->name, 0, sizeof(id->name));
++    if (ioctl(fd, DIOCGPROVIDERNAME, id->name) < 0 ||
++        ioctl(fd, DIOCGMEDIASIZE, &id->size) < 0 ||
++        ioctl(fd, DIOCGSECTORSIZE, &id->sector) < 0)
++        return -1;
++
++    if (!id->name[0] || !memchr(id->name, '\0', sizeof(id->name)) ||
++        id->size <= 0 || id->sector < 512 || id->sector > 32768 ||
++        (id->sector & (id->sector - 1)) != 0 ||
++        id->size % id->sector != 0) {
++        errno = EINVAL;
++        return -1;
++    }
++    return 0;
++}
++
++static bool
++geom_identical(const struct geom_target *a, const struct geom_target *b)
++{
++    return a->rdev == b->rdev && a->size == b->size &&
++        a->sector == b->sector && strcmp(a->name, b->name) == 0;
++}
++
++static bool
++geom_is_partition_table(const struct gconsumer *c)
++{
++    return c->lg_geom && c->lg_geom->lg_class &&
++        c->lg_geom->lg_class->lg_name &&
++        strcmp(c->lg_geom->lg_class->lg_name, "PART") == 0 &&
++        !LIST_EMPTY(&c->lg_geom->lg_provider);
++}
++
++/*
++ * Audit upstream paths. A partition's PART consumer can aggregate
++ * accesses from other disjoint partitions; accept that consumer itself.
++ * Reject every other active consumer of the same upstream provider, and
++ * any alternate partition table below an ancestor. Reject malformed or
++ * unexpectedly deep topology rather than guessing.
++ */
++static bool
++geom_ancestors_idle(const struct gprovider *p, unsigned depth)
++{
++    const struct gconsumer *path, *other;
++    const struct gprovider *parent;
++
++    if (!p || !p->lg_geom || depth > 64)
++        return false;
++    LIST_FOREACH(path, &p->lg_geom->lg_consumer, lg_consumer) {
++        parent = path->lg_provider;
++        if (!parent || !parent->lg_geom ||
++            parent->lg_geom->lg_rank >= p->lg_geom->lg_rank)
++            return false;
++        LIST_FOREACH(other, &parent->lg_consumers, lg_consumers) {
++            if (other == path)
++                continue;
++            if (!geom_mode(other->lg_mode, 0, 0, 0) ||
++                geom_is_partition_table(other))
++                return false;
++        }
++        if (!geom_ancestors_idle(parent, depth + 1))
++            return false;
++    }
++    return true;
++}
++
++/* Extra mount-table check, including devfs aliases with the same rdev. */
++static bool
++geom_unmounted(const struct geom_target *id)
++{
++    struct statfs *mounts;
++    struct stat st;
++    int count = getmntinfo(&mounts, MNT_NOWAIT);
++    char path[MAXPATHLEN];
++
++    if (count <= 0 || snprintf(path, sizeof(path), "/dev/%s", id->name) >=
++        (int)sizeof(path))
++        return false;
++    for (int i = 0; i < count; i++) {
++        const char *from = mounts[i].f_mntfromname;
++        if (strcmp(from, path) == 0 || strcmp(from, id->name) == 0)
++            return false;
++        if (strncmp(from, "/dev/", 5) == 0 &&
++            stat(from, &st) == 0 && S_ISCHR(st.st_mode) &&
++            st.st_rdev == id->rdev)
++            return false;
++    }
++    return true;
++}
++
++/* Caller holds geom_guard_lock. */
++static int
++geom_snapshot(const struct geom_target *id, unsigned reads, unsigned writes)
++{
++    struct gmesh mesh;
++    struct gclass *cl;
++    struct ggeom *g;
++    struct gprovider *p, *found = NULL;
++    struct gconsumer *c;
++    int status = -1;
++    unsigned dev_consumers = 0;
++
++    memset(&mesh, 0, sizeof(mesh));
++    if (geom_gettree(&mesh) != 0) {
++        fprintf(stderr, "%s: cannot read GEOM topology\n", id->name);
++        errno = EIO;
++        return -1;
++    }
++    LIST_FOREACH(cl, &mesh.lg_class, lg_class)
++        LIST_FOREACH(g, &cl->lg_geom, lg_geom)
++            LIST_FOREACH(p, &g->lg_provider, lg_provider)
++                if (p->lg_name && strcmp(p->lg_name, id->name) == 0) {
++                    if (found)
++                        goto out;
++                    found = p;
++                }
++
++    if (!found || found->lg_mediasize != id->size ||
++        found->lg_sectorsize != id->sector ||
++        !geom_mode(found->lg_mode, reads, writes, 0))
++        goto out;
++
++    /*
++     * The only active consumer on our exact provider must be GEOM DEV,
++     * and its access counts must match the descriptors opened here.
++     * Never repair a whole disk containing visible partition providers.
++     */
++    LIST_FOREACH(c, &found->lg_consumers, lg_consumers) {
++        if (geom_is_partition_table(c))
++            goto out;
++        if (geom_mode(c->lg_mode, 0, 0, 0))
++            continue;
++        if (!c->lg_geom || !c->lg_geom->lg_class ||
++            !c->lg_geom->lg_class->lg_name ||
++            strcmp(c->lg_geom->lg_class->lg_name, "DEV") != 0 ||
++            !geom_mode(c->lg_mode, reads, writes, 0))
++            goto out;
++        dev_consumers++;
++    }
++    if (dev_consumers != 1 || !geom_ancestors_idle(found, 0) ||
++        !geom_unmounted(id))
++        goto out;
++    status = 0;
++out:
++    geom_deletetree(&mesh);
++    if (status != 0) {
++        fprintf(stderr,
++            "%s: GEOM provider busy, mounted, partitioned, or unsafe topology\n",
++            id->name);
++        errno = EBUSY;
++    }
++    return status;
++}
++
++static int
++geom_check(const struct geom_target *id, unsigned reads, unsigned writes)
++{
++    int error;
++
++    pthread_mutex_lock(&geom_guard_lock);
++    error = geom_snapshot(id, reads, writes);
++    pthread_mutex_unlock(&geom_guard_lock);
++    return error;
++}
++
++int
++platform_geom_open(const char *path, bool writable)
++{
++    struct geom_target id, verify;
++    struct stat before, after;
++    char resolved[MAXPATHLEN];
++    int probe = -1, fd = -1, saved;
++
++    if (target.fd != -1) {
++        errno = EBUSY;
++        return -1;
++    }
++    /* Resolve devfs aliases, but never follow a terminal symlink at open. */
++    if (!realpath(path, resolved) || strncmp(resolved, "/dev/", 5) ||
++        lstat(resolved, &before) || !S_ISCHR(before.st_mode)) {
++        errno = ENOTTY;
++        return -1;
++    }
++    probe = open(resolved, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
++    if (probe < 0)
++        return -1;
++    if (fstat(probe, &after) || after.st_dev != before.st_dev ||
++        after.st_ino != before.st_ino || after.st_rdev != before.st_rdev ||
++        geom_identify(probe, &id) || geom_check(&id, 1, 0))
++        goto fail;
++
++    if (!writable) {
++        fd = probe;
++        probe = -1;
++    } else {
++        /* Do not request write access before verifying the read-only probe. */
++        fd = open(resolved, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
++        if (fd < 0 || geom_identify(fd, &verify) ||
++            !geom_identical(&id, &verify) || geom_check(&id, 2, 1))
++            goto fail;
++        close(probe);
++        probe = -1;
++        if (geom_check(&id, 1, 1))
++            goto fail;
++        /* Require working cache flushes before permitting data modification. */
++        if (ioctl(fd, DIOCGFLUSH) < 0) {
++            fprintf(stderr, "%s: GEOM cache flush unsupported: %s\n",
++                id.name, strerror(errno));
++            goto fail;
++        }
++    }
++
++    id.fd = fd;
++    id.writable = writable;
++    target = id;
++    device_alignment = id.sector;
++    fprintf(stderr, "%s: GEOM provider %s, %jd bytes, sector %u, %s\n",
++        path, id.name, (intmax_t)id.size, id.sector,
++        writable ? "experimental RW" : "read-only");
++    return fd;
++fail:
++    saved = errno ? errno : EIO;
++    if (fd >= 0)
++        close(fd);
++    if (probe >= 0)
++        close(probe);
++    errno = saved;
++    return -1;
++}
++
++/*
++ * Revalidate live topology and geometry before writeback or a successful
++ * no-modify exit. Abort rather than continue if a provider becomes busy.
++ * Only the recorded GEOM descriptor is subject to this check.
++ */
++void
++platform_geom_guard(int fd, bool writing)
++{
++    struct geom_target current;
++    struct stat st;
++
++    if (fd != target.fd) {
++        if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
++            fprintf(stderr, "unexpected non-regular XFS I/O target\n");
++            exit(1);
++        }
++        return;
++    }
++    if ((writing && !target.writable) || geom_identify(fd, &current) ||
++        !geom_identical(&target, &current) ||
++        geom_check(&target, 1, target.writable ? 1 : 0)) {
++        fprintf(stderr, "%s: GEOM safety check failed; aborting repair\n",
++            target.name);
++        exit(1);
++    }
++}
++
++/* Linux-style generic mount detection is not used for FreeBSD GEOM opens. */
++int platform_check_ismounted(char *name, char *block, struct stat *s, int verbose)
++{
++    struct stat st;
++    return stat(block, &st) != 0 || !S_ISREG(st.st_mode);
++}
++int platform_check_iswritable(char *name, char *block, struct stat *s)
++{
++    return platform_check_ismounted(name, block, s, 1);
++}
++void platform_set_blocksize(int fd, char *path, dev_t device, int bsz, bool fatal)
++{
++    /* GEOM logical sector size is a property of the provider, not an ioctl
++     * that libxfs can change. Reject attempts to change it. */
++    if (fatal && (fd != target.fd || bsz != (int)target.sector)) {
++        fprintf(stderr, "%s: cannot change GEOM sector size\n", path);
++        exit(1);
++    }
++}
++int
++platform_flush_device(int fd, dev_t device)
++{
++    if (fd == target.fd) {
++        if (!target.writable)
++            return 0;
++        platform_geom_guard(fd, true);
++        if (ioctl(fd, DIOCGFLUSH) < 0) {
++            perror("GEOM cache flush");
++            exit(1);
++        }
++        return 0;
++    }
++    return fsync(fd);
++}
++void
++platform_findsizes(char *path, int fd, long long *sz, int *bsz)
++{
++    struct stat st;
++
++    if (fd == target.fd) {
++        *sz = target.size / 512;
++        *bsz = target.sector;
++        return;
++    }
++    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
++        fprintf(stderr, "%s: not a validated GEOM device or regular image\n", path);
++        exit(1);
++    }
++    *sz = st.st_size / 512;
++    *bsz = 512;
++}
++int platform_direct_blockdev(void) { return 0; }
++int platform_align_blockdev(void)
++{
++    return device_alignment > (unsigned)getpagesize() ?
++        device_alignment : (unsigned)getpagesize();
++}
++int platform_nproc(void)
++{
++    long n = sysconf(_SC_NPROCESSORS_ONLN);
++    return n > 0 && n <= INT_MAX ? n : 1;
++}
++unsigned long platform_physmem(void)
++{
++    unsigned long bytes;
++    size_t n = sizeof(bytes);
++    if (sysctlbyname("hw.physmem", &bytes, &n, NULL, 0) < 0) {
++        perror("hw.physmem"); exit(1);
++    }
++    return bytes / 1024;
++}
++/* Deallocate temporary working memory using the native FreeBSD mechanism. */
++int xfs_fallocate(int fd, int mode, off_t start, off_t len)
++{
++    if (mode == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)) {
++        struct spacectl_range range = {start, len};
++        while (range.r_len) {
++            struct spacectl_range rest = {0, 0};
++            if (fspacectl(fd, SPACECTL_DEALLOC, &range, 0, &rest) < 0)
++                return -1;
++            if (rest.r_len >= range.r_len) { errno = EIO; return -1; }
++            range = rest;
++        }
++        return 0;
++    }
++    /* Upstream libxfs falls back to explicit zero writes on failure. */
++    errno = EOPNOTSUPP;
++    return -1;
++}
+--- a/repair/sb.c
++++ b/repair/sb.c
+@@ -5,6 +5,7 @@
+  */
+ #include "libfrog/util.h"
+ #include "libxfs.h"
++#include "libfrog/platform.h"
+ #include "libxcmd.h"
+ #include "libxlog.h"
+ #include "agheader.h"
+@@ -554,6 +555,9 @@
+ 	if (xfs_sb_version_hascrc(sbp))
+ 		xfs_update_cksum((char *)buf, size, XFS_SB_CRC_OFF);
+ 
++#ifdef __FreeBSD__
++    platform_geom_guard(x.data.fd, true);
++#endif
+ 	if (write(x.data.fd, buf, size) != size) {
+ 		free(buf);
+ 		do_error(_("primary superblock write failed!\n"));
+--- a/repair/xfs_repair.c
++++ b/repair/xfs_repair.c
+@@ -1107,6 +1107,25 @@
+ 	setbuf(stdout, NULL);
+ 
+ 	process_args(argc, argv);
++#ifdef __FreeBSD__
++    /*
++     * Do not enable the Linux prefetch path until its interaction with
++     * the FreeBSD buffer lock implementation has been qualified.
++     */
++    do_prefetch = 0;
++    const char *optin = isa_file ? "XFS_REPAIR_EXPERIMENTAL_IMAGE" :
++        "XFS_REPAIR_EXPERIMENTAL_GEOM";
++    if (log_name != NULL || rt_name != NULL || dangerously || zap_log ||
++        (!no_modify && (!getenv(optin) || strcmp(getenv(optin), "1")))) {
++        fprintf(stderr, "FreeBSD alpha: offline image (-f) or GEOM provider; "
++                "writes require %s=1; "
++                "-d, -L and external devices unsupported\n", optin);
++        return 2;
++    }
++    if (!no_modify)
++        fprintf(stderr, "WARNING: experimental repair can destroy data. "
++                "Use only disposable offline storage.\n");
++#endif
+ 	xfs_init(&x);
+ 
+ 	msgbuf = malloc(DURATION_BUF_SIZE);
+@@ -1132,6 +1151,27 @@
+ 			check_fs_vs_host_sectsize(&psb);
+ 	}
+ 
++#ifdef __FreeBSD__
++    if (!isa_file) {
++        /*
++         * An unverified primary superblock cannot safely establish sector
++         * compatibility, size, or the absence of external devices. Raw
++         * write repair is therefore restricted to a verified primary.
++         */
++        rval = get_sb(&psb, 0, XFS_MAX_SECTORSIZE, 0);
++        if (rval != XR_OK && (!no_modify || x.data.bsize > 512)) {
++            do_error("GEOM: a valid primary superblock is required in this mode\n");
++        }
++        if (rval == XR_OK &&
++            (psb.sb_blocksize < BBSIZE || psb.sb_sectsize < x.data.bsize ||
++             psb.sb_dblocks > (uint64_t)x.data.size /
++                 (psb.sb_blocksize / BBSIZE) ||
++             !psb.sb_logstart || psb.sb_rblocks)) {
++            do_error("GEOM: incompatible geometry, external log or realtime device\n");
++        }
++    }
++#endif
++
+ 	/* do phase1 to make sure we have a superblock */
+ 	phase1(temp_mp);
+ 	phase_end(temp_mp, 1);
+@@ -1157,6 +1197,14 @@
+ 	if (isa_file)
+ 		check_fs_vs_host_sectsize(&psb);
+ 
++#ifdef __FreeBSD__
++    if (!isa_file &&
++        (psb.sb_blocksize < BBSIZE || psb.sb_sectsize < x.data.bsize ||
++         psb.sb_dblocks > (uint64_t)x.data.size / (psb.sb_blocksize / BBSIZE) ||
++         !psb.sb_logstart || psb.sb_rblocks))
++        do_error("GEOM: incompatible verified superblock geometry\n");
++#endif
++
+ 	/*
+ 	 * Prepare the mount structure. Point the log reference to our local
+ 	 * copy so it's available to the various phases. The log bits are
+@@ -1469,6 +1517,9 @@
+ 		 * reformat.
+ 		 */
+ 		format_log_max_lsn(mp);
++#ifdef __FreeBSD__
++        platform_geom_guard(x.data.fd, false);
++#endif
+ 
+ 		do_log(
+ 	_("No modify flag set, skipping filesystem flush and exiting.\n"));
+--- a/compat/asm/types.h
++++ b/compat/asm/types.h
+@@ -0,0 +1,18 @@
++#ifndef XFS_BSD_TYPES_H
++#define XFS_BSD_TYPES_H
++#include <stdint.h>
++typedef uint8_t __u8;
++typedef uint16_t __u16;
++typedef uint32_t __u32;
++typedef uint64_t __u64;
++typedef int8_t __s8;
++typedef int16_t __s16;
++typedef int32_t __s32;
++typedef int64_t __s64;
++typedef uint16_t __be16;
++typedef uint32_t __be32;
++typedef uint64_t __be64;
++typedef uint16_t __le16;
++typedef uint32_t __le32;
++typedef uint64_t __le64;
++#endif
+--- a/compat/mntent.h
++++ b/compat/mntent.h
+@@ -0,0 +1,13 @@
++#ifndef XFS_BSD_MNTENT_H
++#define XFS_BSD_MNTENT_H
++#include <stdio.h>
++struct mntent {
++    char *mnt_fsname, *mnt_dir, *mnt_type, *mnt_opts;
++    int mnt_freq, mnt_passno;
++};
++#define MOUNTED "/etc/fstab"
++#define MNTOPT_RO "ro"
++FILE *setmntent(const char *, const char *);
++struct mntent *getmntent(FILE *);
++int endmntent(FILE *);
++#endif
+--- a/compat/sys/xattr.h
++++ b/compat/sys/xattr.h
+@@ -0,0 +1,8 @@
++#ifndef XFS_BSD_XATTR_H
++#define XFS_BSD_XATTR_H
++#define XATTR_CREATE 1
++#define XATTR_REPLACE 2
++#define XATTR_NAME_MAX 255
++#define XATTR_SIZE_MAX 65536
++#define XATTR_LIST_MAX 65536
++#endif

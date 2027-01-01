@@ -61,6 +61,10 @@ da_alloc(struct volume *fs, struct node *n, uint8_t *dir, struct changes *c,
 	c->shrink = false;
 	c->hole = true;
 	c->logical = db;
+	/* Both directory growth paths can use a deep reverse-map tree.
+	 * Leaf1 promotion must split its paired owner before rm_finish. */
+	c->directory_page = true;
+	c->directory_pair = len == 2;
 	uint8_t *ip;
 	int e = bm_stage(fs, n, c);
 	if (e)
@@ -68,7 +72,14 @@ da_alloc(struct volume *fs, struct node *n, uint8_t *dir, struct changes *c,
 	e = layout_prepare(fs, n, c, len, &ip, disk);
 	if (e)
 		return e;
-	return bm_finish(fs, n, c, dir, ip);
+	if (len != 1)
+		return bm_finish(fs, n, c, dir, ip);
+	/* layout_prepare finalized the fork before recomputing RMAP keys. */
+	dir[5] = ip[5];
+	be64enc(dir + 24, be64dec(ip + 24));
+	be64enc(dir + 64, be64dec(ip + 64));
+	memcpy(dir + CORE, ip + CORE, n->forklen);
+	return 0;
 }
 
 /* Reserve two adjacent physical blocks in one allocator operation.
@@ -82,17 +93,21 @@ da_promote(struct volume *fs, struct node *n, uint8_t *dir, struct changes *c,
 	if (e)
 		return e;
 	unsigned count = be64dec(dir + 24), nr = be16dec(c->rmap + 6);
-	if (count >= n->forklen / 16 || nr >= RMAP_MAX)
+	if (dir[5] != EXTENTS || count >= n->forklen / 16 ||
+	    nr >= c->rm_capacity)
 		return ENOSPC;
 	uint8_t *ex = dir + CORE + 16 * (count - 1);
 	uint64_t value = be64dec(ex + 8);
 	unsigned len = value & 0x1fffff;
-	if (len < 2 || (value >> 21) + len != disk + 2 ||
+	uint64_t extent_start;
+	if (extent_physical(fs, ex, &extent_start))
+		return EIO;
+	if (len < 2 || extent_start + len != disk + 2 ||
 	    (be64dec(ex) >> 9) + len != DA_ROOT + 3)
 		return EIO;
 	unsigned j = 0;
 	uint8_t *r = c->rmap + 56;
-	while (j < nr && be32dec(r) + c->base != (value >> 21)) {
+	while (j < nr && be32dec(r) + c->base != extent_start) {
 		j++;
 		r += 24;
 	}
@@ -107,7 +122,7 @@ da_promote(struct volume *fs, struct node *n, uint8_t *dir, struct changes *c,
 	be16enc(c->rmap + 6, nr + 1);
 	be64enc(ex + 8, value - 1);
 	be64enc(ex + 16, (uint64_t)FREE_DB << 9);
-	be64enc(ex + 24, ((disk + 1) << 21) | 1);
+	extent_store(fs, ex + 16, disk + 1, 1);
 	be64enc(dir + 24, count + 1);
 	uint8_t *child, *space, *root = l->page;
 	if ((e = da_page(fs, n, l, DA_ROOT + 1, disk, &child)) ||
@@ -125,7 +140,9 @@ da_promote(struct volume *fs, struct node *n, uint8_t *dir, struct changes *c,
 	be32enc(root + 64, be32dec(child + 56 + 8 * l->count));
 	be32enc(root + 68, DA_ROOT + 1);
 	l->node = true;
-	return 0;
+	/* The two logical owners are now distinct, so recursive RMAP
+	 * propagation sees the final records and no stale high key. */
+	return rm_finish(fs, c, (c->base ? c->other : c->ag) + 512);
 }
 
 static int
@@ -172,7 +189,7 @@ da_split(struct volume *fs, struct node *n, uint8_t *dir, struct changes *c,
 static int
 da_insert(struct volume *fs, struct node *n, uint8_t *dir, struct changes *c,
 	  struct block_image *b, struct leaf_image *l, struct componentname *cn,
-	  uint64_t ino, bool directory)
+	  uint64_t ino, unsigned type)
 {
 	uint8_t *root = l->page, *space, *child;
 	unsigned pages = n->size / BS, children = be16dec(root + 56);
@@ -198,13 +215,17 @@ da_insert(struct volume *fs, struct node *n, uint8_t *dir, struct changes *c,
 	    (e = da_page(fs, n, l, be32dec(entry + 4), 0, &child)))
 		return e;
 	unsigned nr = be16dec(child + 56);
-	if (!nr || nr >= 504 || be16dec(child + 58) ||
+	if (!nr || nr > 504 || be16dec(child + 58) > nr ||
 	    be32dec(child + 56 + 8 * nr) != be32dec(entry) ||
 	    be32dec(child) != (slot + 1 < children ? be32dec(entry + 12) : 0) ||
 	    be32dec(child + 4) != (slot ? be32dec(entry - 4) : 0) ||
 	    be32dec(space + 48) || be32dec(space + 52) != pages ||
 	    be32dec(space + 56) != pages)
 		return EOPNOTSUPP;
+	if ((e = da_compact_stale(child, &nr)))
+		return e;
+	if (nr >= 504)
+		return ENOSPC;
 	unsigned step = roundup2(12 + cn->cn_namelen, 8), db = 0;
 	while (db < pages && be16dec(space + 64 + 2 * db) < step)
 		db++;
@@ -240,7 +261,7 @@ da_insert(struct volume *fs, struct node *n, uint8_t *dir, struct changes *c,
 		be16enc(b->page + 50, BS - 64);
 		da_unused(b->page, 64, BS - 64);
 	}
-	if ((e = da_place(b->page, cn, ino, directory, &pos)))
+	if ((e = da_place(b->page, cn, ino, type, &pos)))
 		return e;
 	be16enc(space + 64 + 2 * db, be16dec(b->page + 50));
 	unsigned j = nr;

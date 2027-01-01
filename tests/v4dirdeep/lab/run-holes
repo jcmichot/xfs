@@ -1,0 +1,29 @@
+#!/bin/bash
+set -eu
+. ./env
+W=$(cat dev12-dir)
+. "$here/guests.sh"
+v=$1; sys=$D/vm$v; build=$(cat "$W/build-$v.out")
+case $v in 14.5) prefix=hole14;;15.2) prefix=hole15;;*) exit 2;;esac
+here=$W; log="holes-$v"
+cat > "$W/$log.sh" <<GUEST
+#!/bin/sh
+set -eu
+test -f /XFS_DISPOSABLE_GUEST
+export PATH=/bin:/sbin:/rescue
+kldload /xfs.ko
+mount -t xfs -o rw,v4write /dev/vtbd0 /mnt
+/exercise write $prefix 31 32 80 255
+umount /mnt
+mount -t xfs -o ro /dev/vtbd0 /mnt
+/exercise read $prefix 31 32 80 255
+umount /mnt
+echo DONE_HOLES
+GUEST
+cd "$W"
+bsd_guest "$log" "$log" "$build" DONE_HOLES bin-holes
+rm -rf "$log.iso" "$log.iso-root"
+xfs_repair -n -m 2800 -f bin-holes >"$log.repair" 2>&1
+python3 "$root/tests/v4dirdeep/audit.py" bin-holes /d31 >"$log.audit"
+xfs_db -r -f -c 'path /d31' -c 'p core.size core.nblocks core.nextents' -c bmap bin-holes >"$log.map"
+echo PASS

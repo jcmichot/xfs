@@ -1,0 +1,112 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause
+# Empty and retire a Linux-created V4 BMAP directory with actual rsync.
+set -euo pipefail
+: "${ROOT:?source tree}" "${WORK:?private sparse-capable workspace}" "${D:?sysroots}" "${LINUX_MODULES:?}" "${LINUX_KERNEL:?}" "${BUSYBOX:?}" "${RSYNC_BUILD:?upstream FreeBSD binaries}"
+cd "$WORK"
+operation=$1; image=$2; shift 2
+[[ $image =~ ^[a-zA-Z0-9._-]+$ && ! -L $image ]]
+guest() {
+    local log=$1 mode=$2
+    [[ -f $image && ! -L $image ]]
+    timeout 1200 qemu-system-x86_64 -accel tcg,tb-size=8 -vga none -display none \
+        -serial stdio -m 256 -cpu max -nic none -no-reboot \
+        "${boot[@]}" -drive "file=$image,if=virtio,format=raw$mode" >"$log.raw" 2>&1
+    tr -d '\r' <"$log.raw" >"$log.txt"
+}
+linux_guest() {
+    local log=$1 mode=$2 mount_options=$3 command=$4 marker=$5
+    mkdir "$log"
+    sed "/^add('init', init.encode())/i add('empty-test', Path('empty-linux').read_bytes())" "$ROOT/tools/recovery_init.py" > "$log/recovery_init.py"
+    {
+        sed '/^mount -t xfs/,$d' "$ROOT/tools/recovery_init.sh"
+        echo 'touch /XFS_DISPOSABLE_GUEST'
+        echo "mount -t xfs -o $mount_options,nodev,nosuid /dev/vda /mnt"
+        echo "$command"
+        echo 'umount /mnt'
+        echo 'echo LINUX_DONE'
+        printf 'trap - EXIT\npoweroff -f\n'
+    } > "$log/recovery_init.sh"
+    python3 "$log/recovery_init.py" "$LINUX_MODULES" "$BUSYBOX" "$log/init.cpio"
+    boot=(-kernel "$LINUX_KERNEL" -initrd "$log/init.cpio" -append 'console=ttyS0 panic=1')
+    guest "$log" "$mode"
+    grep "^$marker" "$log.txt"
+    grep '^LINUX_DONE' "$log.txt"
+    rm -rf "$log"
+}
+# Some hosts require 4 KiB O_DIRECT alignment on their workspace.
+# Use an exact sparse copy on a filesystem that supports xfsprogs' 512-byte
+# metadata reads. The copy is private and never used by a running guest.
+offline_dir=
+trap 'if [[ -n $offline_dir ]]; then rm -rf "$offline_dir"; fi' EXIT
+offline() {
+    if [[ -n $offline_dir ]]; then rm -rf "$offline_dir"; fi
+    offline_dir=$(mktemp -d "${XFS_OFFLINE_TMPDIR:-/tmp}/xfs-dir2-check.XXXXXXXX")
+    offline_image=$offline_dir/disk.img
+    cp --sparse=always "$image" "$offline_image"
+    cmp -s "$image" "$offline_image"
+    xfs_repair -n -m 1000 -f "$offline_image" > "$1.repair" 2>&1
+    echo "DEBIAN_REPAIR_PASS $1"
+}
+
+case "$operation" in
+mutate)
+    version=$1; log=$2
+    sys=$D/vm$version; build=$WORK/window-$version
+    mkdir -p "$log.iso-root"/{dev,mnt,tmp}
+    touch "$log.iso-root/XFS_DISPOSABLE_GUEST"
+    printf '#!/bin/sh\n/bin/sh /test\n/sbin/halt -p\n' > "$log.iso-root/rc"
+    cat > "$log.sh" <<'GUEST'
+#!/bin/sh
+set -eu
+test -f /XFS_DISPOSABLE_GUEST
+export PATH=/bin:/sbin:/rescue:/usr/bin
+kldload /xfs.ko
+mount -t xfs -o rw,v4write /dev/vtbd0 /mnt
+mount -t tmpfs tmpfs /tmp
+mkdir /tmp/empty
+rsync --version
+rsync -av --delete /tmp/empty/ /mnt/bmap/
+test -z "$(rsync -ani --checksum --delete /tmp/empty/ /mnt/bmap/)"
+umount /tmp
+/empty-test after-rsync
+umount /mnt
+mount -t xfs -o ro /dev/vtbd0 /mnt
+/empty-test verify
+umount /mnt
+echo DA_EMPTY_DONE
+GUEST
+    grafts=(boot="$sys/boot" boot.config="$sys/boot.config" lib="$sys/lib"
+        libexec="$sys/libexec" rescue="$sys/rescue" dev="$log.iso-root/dev" mnt="$log.iso-root/mnt"
+        tmp="$log.iso-root/tmp" etc/rc="$log.iso-root/rc" etc/passwd="$sys/etc/passwd"
+        etc/master.passwd="$sys/etc/master.passwd" etc/group="$sys/etc/group"
+        XFS_DISPOSABLE_GUEST="$log.iso-root/XFS_DISPOSABLE_GUEST"
+        test="$log.sh" xfs.ko="$(readlink -f "$build/xfs.ko")"
+        usr/bin/rsync="$RSYNC_BUILD/$version/rsync" empty-test="$build/empty")
+    for f in sh cat ls dd pax chmod rm mkdir rmdir ln; do grafts+=("bin/$f=$sys/bin/$f"); done
+    for f in stat touch readlink awk; do grafts+=("usr/bin/$f=$sys/usr/bin/$f"); done
+    for f in init kldload mount umount halt; do grafts+=("sbin/$f=$sys/sbin/$f"); done
+    for f in pwd.db spwd.db nsswitch.conf; do
+        if [[ -f "$sys/etc/$f" ]]; then grafts+=("etc/$f=$sys/etc/$f"); fi
+    done
+    genisoimage -quiet -R -b boot/cdboot -no-emul-boot -m firmware -graft-points -o "$log.iso" "${grafts[@]}"
+    boot=(-boot d -cdrom "$log.iso")
+    guest "$log" ''
+    rm -rf "$log.iso" "$log.iso-root"
+    grep '^DA_EMPTY_DONE' "$log.txt"
+    offline "$log"
+    xfs_db -r -f -c 'sb 0' -c 'p icount ifree fdblocks' "$offline_image" > "$log.counters"
+    xfs_db -r -f -c 'path /reuse' -c 'p core.format core.nextents core.size core.nblocks' \
+        -c bmap "$offline_image" > "$log.geometry"
+    ;;
+linux-rw)
+    log=$1
+    linux_guest "$log" '' rw,nouuid "/empty-test verify
+echo linux > /mnt/linux-write
+test \"\$(cat /mnt/linux-write)\" = linux
+rm /mnt/linux-write" DA_EMPTY_VERIFY_OK
+    offline "$log"
+    xfs_db -r -f -c 'sb 0' -c 'p icount ifree fdblocks' "$offline_image" > "$log.counters"
+    ;;
+*) exit 2 ;;
+esac

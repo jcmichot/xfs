@@ -26,17 +26,19 @@ static int rm_descend(struct volume *fs, struct changes *c, unsigned height)
 			uint8_t *r = c->bm + 72 + 16 * i;
 			if (c->punch && be64dec(r) >> 9 != c->logical)
 				continue;
-			uint64_t disk = be64dec(r + 8) >> 21;
+			uint64_t disk;
+			if (extent_physical(fs, r, &disk))
+				return EIO;
 			if (disk >= c->base && disk - c->base < fs->agsize)
 				target = disk - c->base;
 		}
 	}
 	c->rm = g_malloc((4 * height + 4) * sizeof(*c->rm), M_WAITOK | M_ZERO);
 	c->children = c->rm_height = height;
-	c->pair = c->base + 5;
+	c->pair = c->base + rmap_root_block(c);
 	c->rm[height - 1].page = c->rmap;
 	c->rmap = NULL;
-	unsigned b = 5;
+	unsigned b = rmap_root_block(c);
 	for (unsigned l = height; l-- > 0;) {
 		struct rm_child *f = &c->rm[l];
 		f->disk = c->base + b;
@@ -89,7 +91,7 @@ static int rm_descend(struct volume *fs, struct changes *c, unsigned height)
 			last = hi;
 		}
 		b = be32dec(p + RM_PTR + 4 * f->slot);
-		if (b < 6 || b >= fs->agsize)
+		if (!rmap_child_block(c, b, MIN((uint64_t)fs->agsize, fs->blocks - c->base)))
 			return EIO;
 	}
 	return EIO;
@@ -130,19 +132,18 @@ static int rm_propagate(struct volume *fs, struct changes *c, uint8_t *agf)
 				break;
 			cost += l + 1 == height ? 2 : 1;
 		}
-		struct ranges space = {0};
+		struct ranges space __attribute__((cleanup(ranges_cleanup))) = {0};
 		int e = read_ranges(c, agf, &space, fs->agsize);
 		if (e)
 			return e;
 		struct interval *tail = &space.item[space.count - 1];
-		if (tail->length <= cost || n >= c->rm_capacity)
+		if (tail->length <= cost)
 			return ENOSPC;
 		next = tail->start;
-		uint8_t *r = records + 24 * n++;
-		be32enc(r, next);
-		be32enc(r + 4, cost);
-		be64enc(r + 8, (uint64_t)-5);
-		be64enc(r + 16, 0);
+		/* The preceding owner may already be an AG tree allocation;
+		 * coalesce before distributing the split records. */
+		if ((e = rm_ag_append(records, &n, c->rm_capacity, next, cost)))
+			return e;
 		tail->start += cost;
 		tail->length -= cost;
 		write_ranges(c, agf, &space);

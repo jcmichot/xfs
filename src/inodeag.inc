@@ -5,9 +5,9 @@
 static int choose_inode_ag(struct volume *fs, unsigned shift,
 			   unsigned *selected)
 {
-	if (shift >= 32)
+	if (shift >= 64)
 		return EOPNOTSUPP;
-	unsigned limit = MIN((uint64_t)fs->agcount, 1ULL << (32 - shift));
+	unsigned limit = fs->agcount;
 	for (unsigned cursor = limit; cursor;) {
 		unsigned ag = --cursor;
 		uint64_t base = (uint64_t)ag * fs->agsize;
@@ -43,11 +43,13 @@ static int choose_inode_ag(struct volume *fs, unsigned shift,
 		if (!valid_crc(a, BS, 52) || !valid_crc(b, BS, 52))
 			e = EIO;
 		unsigned count = be16dec(a + 6);
-		usable = be16dec(b + 6) == count &&
-			 be16dec(a + 4) == level - 1 &&
+		unsigned free_count;
+		bool independent;
+		usable = be16dec(a + 4) == level - 1 &&
 			 be16dec(b + 4) == level - 1 &&
-			 (level > 1 || (count <= MAX_CHUNKS && (count || ag) &&
-					!memcmp(a + 56, b + 56, count * 16)));
+			 (level > 1 ? be16dec(b + 6) == count :
+			 (count <= MAX_CHUNKS && (count || ag) &&
+			 !inode_leaf_validate(a, b, &free_count, &independent)));
 		g_free(a);
 		g_free(b);
 		if (e)

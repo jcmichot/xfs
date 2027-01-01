@@ -1,0 +1,21 @@
+#!/bin/bash
+set -eu
+v=$1
+sys=$D/vm$v
+build=$(cat "$v-normal.out")
+W=$(cat dev9-dir)
+. "$here/guests.sh"
+cd "$W/final-v5"
+bsd_guest v5-small "$v-small-tail" "$build" DONE_V5SMALL "small-$v"
+offline "small-$v"
+bsd_guest v5-small "$v-large-tail" "$build" DONE_V5SMALL "large-$v"
+offline "large-$v"
+for name in "small-$v" "large-$v"; do
+    xfs_db -r -f -c 'sb 0' -c 'p dblocks agblocks agcount' "$name" > "$name.geometry"
+    last_ag=$(awk '/^agcount = /{print $3-1}' "$name.geometry")
+    xfs_db -r -f -c "agf $last_ag" -c 'p seqno length freeblks longest' "$name" >> "$name.geometry"
+    grep -q '^length = 8192$' "$name.geometry"
+    echo "TAIL_OK $name"
+done
+python3 "$root/tests/large/mapcheck.py" "large-$v" > "large-$v.map"
+echo PASS

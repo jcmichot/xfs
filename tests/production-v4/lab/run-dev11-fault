@@ -1,0 +1,15 @@
+#!/bin/bash
+set -eu
+. ./env
+v=$1
+sys=$D/vm$v
+W=$(cat dev11-dir)
+. "$here/guests.sh"
+here=$root/tests/production-v4
+cd "$W"
+case "$v" in 14.5) prefix=a14;; 15.2) prefix=a15;; esac
+bsd_guest "fault-$v" "$v-fault" "$W/fault-build-$v" DONE_FAULT exact
+rm -rf "$v-fault.iso" "$v-fault.iso-root"
+cd "$root/.."
+bash run-dev11-linux fault-replay "$v-replay" "$prefix"
+echo PASS

@@ -1,62 +1,121 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
-/* XDB3 places dot and dotdot at offsets 64 and 80. Check the
- * mapping, owner, names and tags before following the parent. */
-static int block_parent(struct volume *fs, uint8_t *ip, uint64_t *ino)
+/*
+ * Read the first mapped data page of an indexed V5 directory. The dot
+ * entries have identical offsets in XDB3 and XDD3; the index has no
+ * dependency on the parent inode number. Keep the validated page when
+ * a rename needs to change dotdot, otherwise release it immediately.
+ * The caller holds inode_lock and supplies a validated v3 inode.
+ */
+static int
+indexed_parent_page(struct volume *fs, const uint8_t *inode,
+    uint64_t child_number, uint64_t *parent_number, struct block_image *image)
 {
-	if (be64dec(ip + 56) != BS || be64dec(ip + 24) != 1 ||
-	    be64dec(ip + CORE) || (be64dec(ip + CORE + 8) & 0x1fffff) != 1)
-		return EOPNOTSUPP;
+	unsigned fork_end = inode[82] ? CORE + 8U * inode[82] : 512;
+	uint64_t extent_count = be64dec(inode + 120) & 16 ?
+	    be64dec(inode + 24) : be32dec(inode + 76);
+	uint64_t size = be64dec(inode + 56);
 	uint64_t disk;
-	if (physical(fs, be64dec(ip + CORE + 8) >> 21, &disk) || !disk ||
-	    owner_check(fs, disk, 1, *ino, 0))
+	uint8_t *data = NULL;
+	int error;
+
+	if (fork_end > 512 || fork_end <= CORE || !extent_count ||
+	    !size || size % BS ||
+	    (inode[5] != EXTENTS && inode[5] != BTREE) ||
+	    (inode[5] == EXTENTS && extent_count > (fork_end - CORE) / 16) ||
+	    (inode[5] == BTREE && fork_end - CORE < 20))
 		return EIO;
-	uint8_t *p;
-	int e = read_block(fs, disk, &p);
-	if (e)
-		return e;
-	if (be32dec(p) != 0x58444233 || !valid_crc(p, BS, 4) ||
-	    be64dec(p + 8) != disk * 8 || memcmp(p + 24, fs->uuid, 16) ||
-	    be64dec(p + 40) != *ino || be64dec(p + 64) != *ino || p[72] != 1 ||
-	    p[73] != '.' || p[74] != 2 || be16dec(p + 78) != 64 || p[88] != 2 ||
-	    p[89] != '.' || p[90] != '.' || p[91] != 2 || be16dec(p + 94) != 80)
-		e = EIO;
-	else
-		*ino = be64dec(p + 80);
-	g_free(p);
-	return e;
+	struct node *directory = malloc(sizeof(*directory) + 512, M_XRO,
+	    M_WAITOK | M_ZERO);
+	directory->ino = child_number;
+	directory->size = size;
+	directory->count = extent_count;
+	directory->forklen = fork_end - CORE;
+	memcpy(directory->data, inode, 512);
+	error = map_block(fs, directory, 0, &disk);
+	if (!error && (!disk || owner_check(fs, disk, 1, child_number, 0)))
+		error = EIO;
+	if (!error)
+		error = read_block(fs, disk, &data);
+	if (!error) {
+		uint32_t magic = be32dec(data);
+		if ((magic != 0x58444433 && magic != 0x58444233) ||
+		    !valid_crc(data, BS, 4) || be64dec(data + 8) != disk * 8 ||
+		    memcmp(data + 24, fs->uuid, 16) ||
+		    be64dec(data + 40) != child_number ||
+		    be64dec(data + 64) != child_number ||
+		    data[72] != 1 || data[73] != '.' || data[74] != XFT_DIR ||
+		    be16dec(data + 78) != 64 || data[88] != 2 ||
+		    data[89] != '.' || data[90] != '.' || data[91] != XFT_DIR ||
+		    be16dec(data + 94) != 80 || !be64dec(data + 80))
+			error = EIO;
+		else {
+			*parent_number = be64dec(data + 80);
+			if (image) {
+				image->disk = disk;
+				image->page = data;
+				data = NULL;
+			}
+		}
+	}
+	if (data)
+		g_free(data);
+	free(directory, M_XRO);
+	return error;
 }
 
-/* Walk on-disk parents under the volume update lock, without
- * acquiring ancestor vnodes in reverse order. Stop at the root. */
-static int check_ancestry(struct volume *fs, uint64_t ino, uint64_t child)
+/* Read an on-disk parent without acquiring ancestor vnodes in reverse
+ * order. The caller holds inode_lock and no ancestry has changed yet. */
+static int
+read_parent_number(struct volume *fs, uint64_t number, uint64_t *parent)
 {
-	for (unsigned depth = 0; depth < 256; depth++) {
-		if (ino == child)
-			return EINVAL;
-		if (ino == fs->root)
-			return 0;
-		if (ino < 128 || ino / 8 >= fs->agsize)
-			return EOPNOTSUPP;
-		uint8_t *page;
-		int e = read_block(fs, ino / 8, &page);
-		if (e)
-			return e;
-		uint8_t *ip = page + 512 * (ino % 8);
-		if (!valid_crc(ip, 512, 100) || be64dec(ip + 152) != ino ||
-		    memcmp(ip + 160, fs->uuid, 16) ||
-		    (be16dec(ip + 2) & S_IFMT) != S_IFDIR)
-			e = EIO;
-		else if (ip[5] == EXTENTS)
-			e = block_parent(fs, ip, &ino);
-		else if (ip[5] != LOCAL || ip[CORE + 1] || be64dec(ip + 56) < 6)
-			e = EOPNOTSUPP;
-		else
-			ino = be32dec(ip + CORE + 2);
-		g_free(page);
-		if (e)
-			return e;
+	uint8_t *page;
+	uint64_t inode_block;
+	if (number < 128 || physical(fs, number >> 3, &inode_block) ||
+	    owner_check(fs, inode_block, 1, (uint64_t)-7, 0))
+		return EIO;
+	int error = read_block(fs, inode_block, &page);
+	if (error)
+		return error;
+	uint8_t *inode = page + 512 * (number % 8);
+	if (be16dec(inode) != 0x494e || inode[4] != 3 ||
+	    !valid_crc(inode, 512, 100) || be64dec(inode + 152) != number ||
+	    memcmp(inode + 160, fs->uuid, 16) ||
+	    (be16dec(inode + 2) & S_IFMT) != S_IFDIR ||
+	    !be32dec(inode + 16))
+		error = EIO;
+	else if (inode[5] == EXTENTS || inode[5] == BTREE)
+		error = indexed_parent_page(fs, inode, number, parent, NULL);
+	else if (inode[5] == LOCAL)
+		error = shortform_parent(inode, parent);
+	else
+		error = EOPNOTSUPP;
+	g_free(page);
+	return error;
+}
+
+/* Follow every fast-path ancestor (including the skipped hop) to
+ * reject a move into its own subtree. The slower walker detects a
+ * malformed on-disk cycle without imposing an arbitrary depth limit. */
+static int
+check_ancestry(struct volume *fs, uint64_t destination, uint64_t child)
+{
+	uint64_t slow = destination, fast = destination;
+	for (;;) {
+		for (unsigned hop = 0; hop < 2; hop++) {
+			if (fast == child)
+				return EINVAL;
+			if (fast == fs->root)
+				return 0;
+			int error = read_parent_number(fs, fast, &fast);
+			if (error)
+				return error;
+		}
+		int error = read_parent_number(fs, slow, &slow);
+		if (error)
+			return error;
+		if (slow == fast && fast != fs->root)
+			return ELOOP;
 	}
-	return ELOOP;
 }
 
 /* The VFS supplies a locked target parent. Lock the source without
@@ -74,33 +133,39 @@ static int move_file(struct vop_rename_args *ap)
 	if (vn_lock(from, LK_EXCLUSIVE | LK_NOWAIT))
 		return EBUSY;
 	bool directory = ap->a_fvp->v_type == VDIR;
+	unsigned type = namespace_type(ap->a_fvp->v_type);
 	if (directory && vn_lock(ap->a_fvp, LK_EXCLUSIVE | LK_NOWAIT)) {
 		VOP_UNLOCK(from);
 		return EBUSY;
 	}
 	unsigned count = directory ? 3 : 2;
 	struct node *dirs[] = {NODE(from), NODE(to), NODE(ap->a_fvp)};
-	uint64_t blocks[] = {dirs[0]->ino / 8, dirs[1]->ino / 8,
-			     dirs[2]->ino / 8};
+	uint64_t blocks[3];
 	uint8_t *pages[3] = {0}, *ip[3];
 	struct block_image images[3] = {0};
 	struct leaf_image indexes[2] = {0};
 	struct changes changes = {0};
 	int e = EIO;
 	sx_xlock(&fs->inode_lock);
+	compact_leaf1_tail(fs, dirs[0]);
+	for (unsigned i = 0; i < count; i++)
+		if (physical(fs, dirs[i]->ino >> 3, &blocks[i]))
+			goto out;
 	if (fs->failed || !fs->cycle || fs->cycle >= 0xfeedbabd ||
 	    fs->logblocks < 17 || fs->next >= fs->logblocks * 8)
 		goto out;
-	if (!directory && large_dir(dirs[0]) && large_dir(dirs[1])) {
+	if (large_dir(dirs[1])) {
 		if ((e = large_prepare(fs, dirs[1], ap->a_tcnp, true)))
 			goto out;
 	}
 	for (unsigned i = 0; i < count; i++) {
 		struct node *d = dirs[i];
-		bool big = !directory && large_dir(d);
-		if (d->ino < 128 ||
-		    (!big && (d->ino / 8 >= fs->agsize || !writable_dir(d))) ||
-		    d->data[82] || be16dec(d->data + 90) ||
+		/* The moving child needs only its first data block, not
+		 * the writable DA/BMAP allocator used for the two parents. */
+		bool supported = i < 2 ? writable_dir(d) || large_dir(d) :
+		    d->data[5] == LOCAL || d->data[5] == EXTENTS || d->data[5] == BTREE;
+		if (d->ino < 128 || !supported ||
+		    !empty_attribute_fork(d->data) || be16dec(d->data + 90) ||
 		    be64dec(d->data + 120) != 24) {
 			e = EOPNOTSUPP;
 			goto out;
@@ -122,28 +187,22 @@ static int move_file(struct vop_rename_args *ap)
 		}
 	}
 	uint64_t ino = NODE(ap->a_fvp)->ino;
-	if (directory && ip[2][5] == BTREE) {
-		e = EOPNOTSUPP;
-		goto out;
-	}
 	if (directory) {
-		bool block = ip[2][5] == EXTENTS;
+		bool block = ip[2][5] != LOCAL;
 		if (block) {
-			uint64_t parent = ino;
-			if ((e = block_parent(fs, ip[2], &parent)))
+			uint64_t parent;
+			e = indexed_parent_page(fs, ip[2], ino, &parent, &images[2]);
+			if (e)
 				goto out;
 			if (parent != dirs[0]->ino) {
 				e = EIO;
 				goto out;
 			}
-			if ((e = map_block(fs, dirs[2], 0, &images[2].disk)) ||
-			    (e = read_block(fs, images[2].disk,
-					    &images[2].page)))
-				goto out;
 			be64enc(images[2].page + 80, dirs[1]->ino);
 		}
-		if ((!block && (ip[2][CORE + 1] || be64dec(ip[2] + 56) < 6 ||
-				be32dec(ip[2] + CORE + 2) != dirs[0]->ino)) ||
+		uint64_t old_parent;
+		if ((!block && (shortform_parent(ip[2], &old_parent) ||
+				old_parent != dirs[0]->ino)) ||
 		    be32dec(ip[0] + 16) < 3 ||
 		    be32dec(ip[1] + 16) == UINT32_MAX) {
 			e = EOPNOTSUPP;
@@ -151,8 +210,9 @@ static int move_file(struct vop_rename_args *ap)
 		}
 		if ((e = check_ancestry(fs, dirs[1]->ino, ino)))
 			goto out;
-		if (!block)
-			be32enc(ip[2] + CORE + 2, dirs[1]->ino);
+		if (!block && (e = shortform_edit(ip[2], NULL, dirs[1]->ino,
+		    XFT_DIR, false, true)))
+			goto out;
 		be32enc(ip[0] + 16, be32dec(ip[0] + 16) - 1);
 		be32enc(ip[1] + 16, be32dec(ip[1] + 16) + 1);
 	}
@@ -164,57 +224,48 @@ static int move_file(struct vop_rename_args *ap)
 			 * the target insertion together without allocating a
 			 * new destination page. */
 			struct leaf_image *l = &indexes[i];
-
-			struct node *n = dirs[i];
-			if (directory || map_block(fs, n, DA_ROOT, &l->disk) ||
-			    !l->disk ||
-			    owner_check(fs, l->disk, 1, n->ino, DA_ROOT)) {
-				e = EOPNOTSUPP;
-				goto out;
-			}
-			if ((e = read_block(fs, l->disk, &l->page)))
-				goto out;
-			uint8_t *r = l->page;
-			if (be16dec(r + 8) != DA_NODE ||
-			    !valid_crc(r, BS, 12) ||
-			    be64dec(r + 16) != l->disk * 8 ||
-			    memcmp(r + 32, fs->uuid, 16) ||
-			    be64dec(r + 48) != n->ino) {
-				e = EOPNOTSUPP;
-				goto out;
-			}
-			if (large_dir(n))
-				e = large_edit(fs, n, &images[i], l, cn, NULL,
-					       ino, !i);
-			else if (!i)
-				e = da_modify(fs, n, &images[i], l, cn, NULL,
-					      ino, false);
-			else
-				e = da_insert(fs, n, ip[i], &changes,
-					      &images[i], l, cn, ino, false);
+			/* Leaf1, bounded DA_NODE and large DA_NODE all share this
+			 * editor. Only the destination may allocate a page. */
+			e = leaf_edit(fs, dirs[i], ip[i], &images[i], l,
+			    &changes, cn, ino, type, !i);
 			regions += 3 + 2 * l->used;
 		} else if (ip[i][5] == EXTENTS) {
 			e = edit_block(fs, dirs[i], &images[i], cn, ino,
-				       directory, !i, NULL);
+				       type, !i, NULL, 0, 0);
 			regions++;
 		} else
-			e = i ? insert_name(ip[i], cn, ino, directory)
-			      : erase_name(ip[i], cn, ino, directory);
+			e = i ? insert_name(ip[i], cn, ino, type)
+			      : erase_name(ip[i], cn, ino, type);
+		if (i && e == ENOSPC && ip[i][5] == LOCAL) {
+			e = promote_dir(fs, dirs[i], ip[i], &changes,
+			    &images[i], cn, ino, type);
+			if (!e)
+				regions++;
+		} else if (i && e == ENOSPC && dirs[i]->count == 1) {
+			if (images[i].page)
+				g_free(images[i].page);
+			memset(&images[i], 0, sizeof(images[i]));
+			e = leaf_edit(fs, dirs[i], ip[i], &images[i], &indexes[i],
+			    &changes, cn, ino, type, false);
+			if (!e)
+				regions += 2 + 2 * indexes[i].used;
+		}
 		if (e)
 			goto out;
 	}
 	/* Ten regions cover AGF, three trees and the superblock.
 	 * Include the changed destination fork and optional BMA3 leaf. */
 	if (changes.ag)
-		regions += 11 + (changes.bm ? 2 : 0);
+		regions += 11 + 2 * changes.fl_dirty + 2 * changes.changed +
+		    (changes.bm ? 2 : 0);
 	struct timespec ts;
 	nanotime(&ts);
 	uint64_t stamp =
 	    ((uint64_t)ts.tv_sec + 2147483648ULL) * 1000000000 + ts.tv_nsec;
 	uint32_t tid = 0xe000000 + fs->next;
 	uint64_t lsn = ((uint64_t)fs->cycle << 32) | fs->next;
-	uint8_t *h = g_malloc(36 * BS, M_WAITOK);
-	memset(h, 0, 36 * BS);
+	uint8_t *h = g_malloc(CHAIN_MAX + 512 + 4 * BS, M_WAITOK);
+	memset(h, 0, CHAIN_MAX + 512 + 4 * BS);
 	uint8_t *p = xw_op(h + 512, tid, 0, 1);
 	p = xw_op(p, tid, 16, 0);
 	memcpy(p, "NART", 4);
@@ -228,14 +279,14 @@ static int move_file(struct vop_rename_args *ap)
 		be64enc(ip[i] + 48, stamp);
 		be64enc(ip[i] + 104, be64dec(ip[i] + 104) + 1);
 		p = creation_item(
-		    p, tid, ip[i],
+		    p, tid, ip[i], blocks[i],
 		    i == 1 && changes.ag
 			? (changes.bm ? 88 : 16 * be64dec(ip[i] + 24))
 		    : images[i].page ? 0
 				     : be64dec(ip[i] + 56));
 		if (images[i].page)
 			p = log_prefix(p, tid, images[i].disk * 8, 8,
-				       i < 2 && indexes[i].node ? 0x5800
+				       be32dec(images[i].page) == 0x58444433 ? 0x5800
 								: 0x5000,
 				       images[i].page, BS);
 		be64enc(ip[i] + 112, lsn);
@@ -243,10 +294,11 @@ static int move_file(struct vop_rename_args *ap)
 	}
 	for (unsigned i = 0; i < 2; i++) {
 		struct leaf_image *l = &indexes[i];
-		if (!l->node)
+		if (!l->page)
 			continue;
-		p = log_prefix(p, tid, l->disk * 8, 8, 0x7800, l->page,
-			       roundup2(64 + 8 * be16dec(l->page + 56), 128));
+		p = log_prefix(p, tid, l->disk * 8, 8,
+		    l->node ? 0x7800 : 0x6800, l->page,
+		    l->node ? roundup2(64 + 8 * be16dec(l->page + 56), 128) : BS);
 		for (unsigned j = 0; j < l->used; j++) {
 			struct da_buffer *z = &l->extra[j];
 			p = log_prefix(p, tid, z->disk * 8, 8, z->type, z->p,
@@ -265,7 +317,7 @@ static int move_file(struct vop_rename_args *ap)
 		e = write_growth(fs, &changes, lsn);
 	for (unsigned i = 0; !e && i < 2; i++) {
 		struct leaf_image *l = &indexes[i];
-		if (!l->node)
+		if (!l->page)
 			continue;
 		for (unsigned j = 0; !e && j < l->used; j++) {
 			struct da_buffer *z = &l->extra[j];
@@ -353,6 +405,8 @@ out:
 	for (unsigned i = 0; i < count; i++)
 		if (pages[i])
 			g_free(pages[i]);
+	if (!e)
+		compact_leaf1_tail(fs, dirs[0]);
 	sx_xunlock(&fs->inode_lock);
 	if (!e) {
 		cache_purge(ap->a_fvp);

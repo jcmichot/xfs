@@ -1,0 +1,47 @@
+#!/bin/bash
+set -eu
+. ./env
+W=$(cat dev12-dir)
+. "$here/guests.sh"
+v=$1; sys=$D/vm$v; build="$W/regression-$v"
+mkdir "$W/v5-$v"
+cd "$W/v5-$v"
+# V5 Linux defaults (including reflink and rmap) and native creation.
+for name in dec bin; do
+    case $name in dec) capacity=20000000000000;;bin) capacity=21990232555520;;esac
+    truncate -s "$capacity" "$name"
+    mkfs.xfs -K -l size=64m -m rmapbt=1 "$name" >"$name.mkfs" 2>&1
+    bsd_guest v5-linux "$name-linux" "$build" DONE_V5LINUX "$name"
+    offline "$name"
+    python3 "$root/tests/large/mapcheck.py" "$name" > "$name.map"
+    rm -rf "$name-linux.iso" "$name-linux.iso-root"
+done
+for name in small large; do
+    case $name in small) capacity=2181038080;;large) capacity=21990266109952;;esac
+    truncate -s "$capacity" "$name"
+    bsd_guest v5-small "$name-native" "$build" DONE_V5SMALL "$name"
+    offline "$name"
+    rm -rf "$name-native.iso" "$name-native.iso-root"
+    xfs_db -r -f -c 'sb 0' -c 'p dblocks agblocks agcount' "$name" > "$name.geometry"
+    last_ag=$(awk '/^agcount = /{print $3-1}' "$name.geometry")
+    xfs_db -r -f -c "agf $last_ag" -c 'p seqno length freeblks longest' "$name" >> "$name.geometry"
+    grep -q '^length = 8192$' "$name.geometry"
+done
+python3 "$root/tests/large/mapcheck.py" large > large.map
+for pair in default native; do
+    log="$pair-readback"
+    mkdir "$log"
+    cp "$root/tools/recovery_init.py" "$log/recovery_init.py"
+    {
+        sed '/^mount -t xfs/,$d' "$root/tools/recovery_init.sh"
+        echo 'touch /XFS_DISPOSABLE_GUEST'
+        cat "$root/tests/large/linux-check.sh"
+        printf '\ntrap - EXIT\npoweroff -f\n'
+    } > "$log/recovery_init.sh"
+    python3 "$log/recovery_init.py" "$LINUX_MODULES" "$BUSYBOX" "$log/init.cpio"
+    boot=(-kernel "$LINUX_KERNEL" -initrd "$log/init.cpio" -append 'console=ttyS0 panic=1')
+    if [[ $pair = default ]]; then guest "$log" ',readonly=on' dec bin; else guest "$log" ',readonly=on' small large; fi
+    test "$(grep -c '^VERIFIED-' "$log.txt")" -eq 2
+    echo READBACK_OK "$pair"
+done
+echo PASS

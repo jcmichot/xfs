@@ -28,12 +28,50 @@ xw_core(uint8_t *dst, const uint8_t *src)
 		le64enc(dst + qwords[i], be64dec(src + qwords[i]));
 	le32enc(dst + 100, 0);
 }
+/* Metadata-only updates must not change the inode type, allocation,
+ * attribute fork, or set-ID bits. Only a live, tracked orphan may use
+ * the descriptor exception; recovery must not assume a live vnode. */
+static bool
+metadata_inode(struct volume *fs, const uint8_t *ip, uint64_t ino,
+    bool allow_unlinked)
+{
+	unsigned type = be16dec(ip + 2) & S_IFMT;
+	return ip[4] == 3 && be64dec(ip + 120) == 24 &&
+	    !be16dec(ip + 90) && !(be16dec(ip + 2) & 06000) &&
+	    (!ip[82] || (ip[83] == EXTENTS && !be32dec(ip + 76) &&
+	    ip[82] <= (512 - CORE) / 8)) &&
+	    ((type == S_IFREG && namespace_inode(fs, ino) &&
+	    (be32dec(ip + 16) > 0 || allow_unlinked) &&
+	    (ip[5] == EXTENTS || ip[5] == BTREE)) ||
+	    (type == S_IFLNK && namespace_inode(fs, ino) && be32dec(ip + 16) > 0 &&
+	    (ip[5] == LOCAL || ip[5] == EXTENTS)) ||
+	    (type == S_IFDIR && (ino == fs->root || namespace_inode(fs, ino)) &&
+	    be32dec(ip + 16) >= 2 &&
+	    (ip[5] == LOCAL || ip[5] == EXTENTS || ip[5] == BTREE)));
+}
+
+/* XFS bigtime stores unsigned nanoseconds since 1901-12-13.
+ * Use the Linux-compatible upper bound, rounded down to whole seconds. */
+static int
+metadata_time(const struct timespec *t, uint64_t *stamp)
+{
+	if (t->tv_nsec < 0 || t->tv_nsec >= 1000000000)
+		return EINVAL;
+	if (t->tv_sec < INT32_MIN || t->tv_sec > 16299260424LL)
+		return EOVERFLOW;
+	*stamp = (uint64_t)(t->tv_sec - (int64_t)INT32_MIN) *
+	    1000000000ULL + t->tv_nsec;
+	return 0;
+}
+
+#define XW_META_TID 0x16000000U
+
 /* Shared encoder: recovery verifies the complete canonical bytes. */
 static void
 xw_encode(struct volume *fs, uint8_t *inode, uint64_t block, uint8_t *h,
-	  uint32_t pos, uint32_t cycle, uint32_t prev)
+	  uint32_t pos, uint32_t cycle, uint32_t prev, bool metadata)
 {
-	uint32_t tid = 0x09000000U + pos;
+	uint32_t tid = (metadata ? XW_META_TID : 0x09000000U) + pos;
 
 	uint8_t *data = h + 512;
 	memset(h, 0, 1024);
@@ -62,9 +100,9 @@ xw_encode(struct volume *fs, uint8_t *inode, uint64_t block, uint8_t *h,
 		le32enc(p + 4, 1);
 		uint64_t ino = be64dec(inode + 152);
 		le64enc(p + 16, ino);
-		le64enc(p + 40, (block & ~3ULL) * 8);
+		le64enc(p + 40, inode_log_sector(ino, block));
 		le32enc(p + 48, 32);
-		le32enc(p + 52, (block % 4) * BS + (ino % 8) * 512);
+		le32enc(p + 52, (ino % 32) * 512);
 		p = xw_op(p + 56, tid, 176, 0);
 		xw_core(p, inode);
 		xw_op(p + 176, tid, 0, 2);
@@ -78,14 +116,14 @@ xw_encode(struct volume *fs, uint8_t *inode, uint64_t block, uint8_t *h,
 	le32enc(h + 32, ~calculate_crc32c(crc, data, 512));
 }
 static int
-xw_record(struct volume *fs, uint8_t *inode, uint64_t block)
+xw_record_kind(struct volume *fs, uint8_t *inode, uint64_t block, bool metadata)
 {
 	uint32_t sectors = fs->logblocks * 8, pos = fs->next;
 	if (!fs->cycle || fs->cycle >= 0xfeedbabd || pos >= sectors)
 		return ENOSPC;
 	uint64_t lsn = ((uint64_t)fs->cycle << 32) | pos;
 	uint8_t *h = g_malloc(1024, M_WAITOK);
-	xw_encode(fs, inode, block, h, pos, fs->cycle, fs->prev);
+	xw_encode(fs, inode, block, h, pos, fs->cycle, fs->prev, metadata);
 	/* Previous home update and current data must precede tail advancement.
 	 * The new COMMIT must be persistent before changing the home inode. */
 	int e = g_io_flush(fs->cp);
@@ -115,6 +153,12 @@ xw_record(struct volume *fs, uint8_t *inode, uint64_t block)
 	}
 	return e;
 }
+static int
+xw_record(struct volume *fs, uint8_t *inode, uint64_t block)
+{
+	return xw_record_kind(fs, inode, block, false);
+}
+
 /* Replay only a canonical single-inode transaction. Compare the reconstructed
  * image, including CRC and COMMIT, before submitting any writes. */
 static int
@@ -132,9 +176,10 @@ replay_core(struct volume *fs, const uint8_t *header)
 		return e ? e : EIO;
 	const uint8_t *core = data + 120;
 	uint64_t ino = le64dec(data + 68);
+	bool metadata = be32dec(header + 44) == XW_META_TID + pos;
 	uint8_t *page = NULL, *expected = g_malloc(1024, M_WAITOK);
 	e = EIO;
-	if (ino < 136 || ino / 8 >= fs->agsize ||
+	if ((!metadata && (!namespace_inode(fs, ino) || ino / 8 >= fs->agsize)) ||
 	    physical(fs, ino >> 3, &block) ||
 	    owner_check(fs, block, 1, (uint64_t)-7, 0) ||
 	    read_block(fs, block, &page))
@@ -142,13 +187,30 @@ replay_core(struct volume *fs, const uint8_t *header)
 	uint8_t *p = page + (ino % 8) * 512;
 	if (!valid_crc(p, 512, 100) || be64dec(p + 152) != ino ||
 	    memcmp(p + 160, fs->uuid, 16) ||
-	    (be16dec(p + 2) & S_IFMT) != S_IFREG || p[5] != EXTENTS || p[82] ||
-	    be32dec(p + 16) != 1 || be64dec(p + 24) > (512 - CORE) / 16 ||
-	    be64dec(p + 112) > lsn || (be64dec(p + 120) & 24) != 24)
+	    be64dec(p + 112) > lsn ||
+	    (metadata ? !metadata_inode(fs, p, ino, false) :
+	    ((be16dec(p + 2) & S_IFMT) != S_IFREG || p[5] != EXTENTS ||
+	    p[82] || !be32dec(p + 16) ||
+	    be64dec(p + 24) > (512 - CORE) / 16 ||
+	    (be64dec(p + 120) & 24) != 24)))
 		goto out;
 	uint64_t size = le64dec(core + 56), old = be64dec(p + 56);
 	bool applied = be64dec(p + 112) == lsn;
-	if (!applied) {
+	if (!applied && metadata) {
+		uint16_t mode = le16dec(core + 2);
+		if ((mode & S_IFMT) != (be16dec(p + 2) & S_IFMT) ||
+		    (mode & 06000) || be64dec(p + 104) == UINT64_MAX)
+			goto out;
+		/* Reconstruct only allowed fields. Full canonical comparison
+		 * below rejects changes to any other core field. */
+		be16enc(p + 2, mode);
+		be32enc(p + 8, le32dec(core + 8));
+		be32enc(p + 12, le32dec(core + 12));
+		static const unsigned times[] = {32, 40, 48, 144};
+		for (unsigned i = 0; i < nitems(times); i++)
+			be64enc(p + times[i], le64dec(core + times[i]));
+		be64enc(p + 104, be64dec(p + 104) + 1);
+	} else if (!applied) {
 		if (old > INT64_MAX || size > (1ULL << 40) || size < old)
 			goto out;
 		/* Growth may reveal only a trailing hole or the old EOF
@@ -170,7 +232,8 @@ replay_core(struct volume *fs, const uint8_t *header)
 		 * comparison. */
 		be64enc(p + 112, le64dec(core + 112));
 	}
-	xw_encode(fs, p, block, expected, pos, cycle, be32dec(header + 36));
+	xw_encode(fs, p, block, expected, pos, cycle, be32dec(header + 36),
+	    metadata);
 	if (memcmp(expected, header, 512) || memcmp(expected + 512, data, 512))
 		goto out;
 	if (!applied) {

@@ -1,0 +1,24 @@
+#!/bin/bash
+set -eu
+. ./env
+W=$(cat dev12-dir)
+. "$here/guests.sh"
+mkdir "$W/v4-matrix"
+cd "$W/v4-matrix"
+# All images are new and regular, and the runner attaches only these files.
+sh "$here/fixtures.sh" > mkfs.txt
+cd freespace.????????
+gcc -O2 -Wall -Werror -static "$here/seed.c" -o ../seed
+gcc -O2 -Wall -Werror -static "$root/tests/dir2/dir2.c" -o dir2
+linux_guest seed prepare '' READY- 2 dec bin
+python3 - "$root" <<'PY'
+import sys
+sys.path.insert(0,sys.argv[1]+'/tests/inobt')
+from clone import clone
+for name in ('dec','bin'):
+    for version in ('14.5','15.2'):
+        clone(name,'-'+version)
+        clone(name,'-fault-'+version)
+PY
+rm -- dec bin
+echo PASS

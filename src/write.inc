@@ -1,23 +1,27 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* Buffered overwrites and bounded allocation on compatible XFS V5 volumes. */
+#define V4_CORE 100
+#define XFS_INODE_PREALLOC 0x0002U /* Linux fallocate / retained preallocation. */
+#define V4_MAX_ITEMS 48 /* At most 200 KiB of buffer payload. */
+#define V4_MAX_LEAVES 7 /* Keep room for directory pages in the journal. */
+
 static bool xw_slot(struct vnode *vp)
 {
-	if (vp->v_type != VREG || (vp->v_mount->mnt_flag & MNT_RDONLY))
+	if (VOL(vp)->v4 || vp->v_type != VREG || !namespace_inode(VOL(vp), NODE(vp)->ino) || (vp->v_mount->mnt_flag & MNT_RDONLY))
 		return false;
 	const uint8_t *p = NODE(vp)->data;
 	bool tree =
-	    p[5] == BTREE && NODE(vp)->count > 21 &&
+	    p[5] == BTREE && NODE(vp)->count > NODE(vp)->forklen / 16 &&
 	    NODE(vp)->count <= 2 * BM_LIMIT &&
 	    (be32dec(p + CORE) == 0x10001 || be32dec(p + CORE) == 0x10002);
-	return (p[5] == EXTENTS || tree) && be32dec(p + 16) == 1 &&
+	return (p[5] == EXTENTS || tree) && (be32dec(p + 16) > 0 || NODE(vp)->orphan) &&
 	       !(be16dec(p + 90) & ~2U) && !(be16dec(p + 2) & 06000) &&
 	       (be64dec(p + 120) == 24 ||
 		(VOL(vp)->reflink && be64dec(p + 120) == 26 &&
 		 p[5] == EXTENTS && NODE(vp)->count &&
 		 NODE(vp)->count <= 21)) &&
-	       (!p[82] ||
-		(p[5] == EXTENTS &&
-		 (p[83] == LOCAL || (p[83] == EXTENTS && !be32dec(p + 76)))));
+	       (!p[82] || (p[83] == EXTENTS && !be32dec(p + 76)) ||
+		(p[5] == EXTENTS && p[83] == LOCAL));
 }
 
 /* Existing initialized blocks need no BMAP allocation or root change.
@@ -29,8 +33,20 @@ static bool write_slot(struct vnode *vp)
 	if (vp->v_type != VREG || (vp->v_mount->mnt_flag & MNT_RDONLY))
 		return false;
 	const uint8_t *p = NODE(vp)->data;
-	return p[5] == BTREE && be16dec(p + CORE) && be16dec(p + CORE) <= 9 &&
-	       be32dec(p + 16) == 1 && !be16dec(p + 90) &&
+	if (VOL(vp)->v4) {
+		/* PREALLOC records are handled by the legacy extent writer.
+		 * Keep immutable, append-only, realtime and all other special
+		 * inode flags out of this experimental update path. */
+		uint16_t inode_flags = be16dec(p + 90);
+		return VOL(vp)->v4write &&
+		    (p[5] == EXTENTS || (p[5] == BTREE &&
+		    be16dec(p + V4_CORE) && be16dec(p + V4_CORE) <= 9)) &&
+		    (be32dec(p + 16) > 0 || NODE(vp)->orphan) && !(inode_flags & ~XFS_INODE_PREALLOC) &&
+		    !(be16dec(p + 2) & 06000) &&
+		    (!p[82] || (p[83] == EXTENTS && !be16dec(p + 80)));
+	}
+	return namespace_inode(VOL(vp), NODE(vp)->ino) && p[5] == BTREE && be16dec(p + CORE) && be16dec(p + CORE) <= 9 &&
+	       (be32dec(p + 16) > 0 || NODE(vp)->orphan) && !be16dec(p + 90) &&
 	       !(be16dec(p + 2) & 06000) && be64dec(p + 120) == 24 &&
 	       (!p[82] || p[83] == LOCAL ||
 		(p[83] == EXTENTS && !be32dec(p + 76)));
@@ -204,9 +220,10 @@ static int update_times(struct volume *fs, struct node *n, uint64_t block)
 #include "writeback.inc"
 #include "holewrite.inc"
 #include "detach.inc"
+#include "legacy.inc"
 /* Map and validate before touching disk. Stage bounded requests, merging
  * partial edge blocks only. Full aligned blocks avoid a read entirely. */
-static int xw_write(struct vop_write_args *ap)
+static int xw_piece(struct vop_write_args *ap)
 {
 	struct vnode *vp = ap->a_vp;
 	struct uio *u = ap->a_uio;
@@ -220,6 +237,8 @@ static int xw_write(struct vop_write_args *ap)
 		return EINVAL;
 	if (!u->uio_resid)
 		return 0;
+	if (fs->v4)
+		return v4_change(vp, u, 0);
 	if (be64dec(n->data + 120) & 2) {
 		int err = unshare_file(vp);
 		if (err)
@@ -367,6 +386,93 @@ finish:
 	free(map, M_XRO);
 	return e;
 }
+/*
+ * Keep bounded transactions even for a large writev. Resolve append once
+ * under the vnode lock. Expose only completed chunks to the caller, since
+ * layout preparation can fail after consuming the temporary uio.
+ */
+static int
+xw_write(struct vop_write_args *ap)
+{
+	struct vnode *vp = ap->a_vp;
+	struct uio *u = ap->a_uio;
+	if (!write_slot(vp) || ap->a_cred->cr_uid != 0)
+		return EROFS;
+	if (VOP_ISLOCKED(vp) != LK_EXCLUSIVE)
+		return EBUSY;
+	if (u->uio_resid < 0 || u->uio_offset < 0)
+		return EINVAL;
+	if (!u->uio_resid)
+		return 0;
+	struct node *n = NODE(vp);
+	uint64_t start = (ap->a_ioflag & IO_APPEND) ? n->size : (uint64_t)u->uio_offset;
+	if ((uint64_t)u->uio_resid > INT64_MAX - start)
+		return EFBIG;
+
+	struct vop_write_args piece = *ap;
+	struct uio *cursor = cloneuio(u);
+	piece.a_uio = cursor;
+	piece.a_ioflag &= ~IO_APPEND;
+	cursor->uio_offset = start;
+	ssize_t done = 0;
+	int e = 0;
+	while (done < u->uio_resid) {
+		uint64_t pos = cursor->uio_offset;
+		size_t bytes = MIN(u->uio_resid - done, 1024 * 1024);
+		/* Do not mix overwrite, hole insertion and extension in
+		 * a single allocator transaction. */
+		if (VOL(vp)->v4 && pos >= n->size && pos / BS == n->size / BS && pos % BS)
+			bytes = MIN(bytes, BS - pos % BS);
+		if (VOL(vp)->v4 && pos >= n->size) {
+			unsigned window_blocks;
+
+			e = v4_write_window(VOL(vp), n, pos / BS, &window_blocks);
+			if (e || !window_blocks) {
+				if (!e)
+					e = EIO;
+				break;
+			}
+			bytes = MIN(bytes, (uint64_t)window_blocks * BS - pos % BS);
+		} else if (pos < n->size) {
+			uint64_t disk;
+			unsigned run = 1;
+			e = map_run(VOL(vp), n, pos / BS, &disk, &run);
+			if (e)
+				break;
+			bytes = MIN(bytes, n->size - pos);
+			bytes = MIN(bytes, (uint64_t)run * BS - pos % BS);
+		}
+		cursor->uio_resid = bytes;
+		e = xw_piece(&piece);
+		if (e || cursor->uio_resid) {
+			if (!e)
+				e = EIO;
+			break;
+		}
+		done += bytes;
+	}
+	freeuio(cursor);
+	if (!done)
+		return e;
+	u->uio_offset = start + done;
+	u->uio_resid -= done;
+	while (done) {
+		struct iovec *iov = u->uio_iov;
+		size_t bytes = MIN((size_t)done, iov->iov_len);
+		if (bytes)
+			iov->iov_base = (char *)iov->iov_base + bytes;
+		iov->iov_len -= bytes;
+		done -= bytes;
+		if (!iov->iov_len) {
+			u->uio_iov++;
+			u->uio_iovcnt--;
+		}
+	}
+	/* A committed prefix cannot be rolled back across transactions.
+	 * Preserve I/O failures. Report a short write on resource exhaustion. */
+	return e == ENOSPC || e == EFBIG ? 0 : e;
+}
+
 /* Called with vnode locked. Close commits pending metadata but
  * only explicit fsync requests a further home-block barrier. */
 static int xw_drain(struct vnode *vp, bool sync)

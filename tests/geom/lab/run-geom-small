@@ -1,0 +1,34 @@
+#!/bin/bash
+set -eu
+v=$1
+sys=$D/vm$v
+G=$(cat geom7-dir)
+root=$PWD/alpha
+base=$(echo "$T"/freespace.????????)
+iso="$G/$v/iso-root"
+mkdir -p "$iso"
+cp -a "$base/$v-normal.iso-root/." "$iso/"
+case "$v" in
+    14.5) binary=repair-port/xfs_repair;;
+    15.2) binary=repair-port/build15/xfs_repair;;
+esac
+cp "$binary" "$iso/xfs_repair"
+cp "$root/tests/geom/guest-small.sh" "$iso/test"
+cp "$sys/sbin/sha256" "$iso/sbin/sha256"
+mkdir -p "$iso/usr/bin"
+cp "$sys/usr/bin/env" "$iso/usr/bin/"
+genisoimage -quiet -R -b boot/cdboot -no-emul-boot -o "$G/$v/boot.iso" "$iso"
+cd "$G/$v"
+timeout 1200 qemu-system-x86_64 -accel tcg -vga none -display none -serial stdio -m 4096 -cpu max -nic none -no-reboot \
+    -boot d -cdrom boot.iso \
+    -drive file=v4,if=none,id=v4,format=raw \
+    -device virtio-blk-pci,drive=v4,addr=0x5 \
+    -drive file=gpt,if=none,id=gpt,format=raw \
+    -device virtio-blk-pci,drive=gpt,addr=0x6 \
+    -drive file=clean,if=none,id=clean,format=raw \
+    -device virtio-blk-pci,drive=clean,addr=0x7 \
+    -drive file=four,if=none,id=four,format=raw \
+    -device virtio-blk-pci,drive=four,addr=0x8,logical_block_size=4096,physical_block_size=4096 > guest.raw 2>&1
+tr -d '\r' < guest.raw > guest.txt
+grep -E '^(EXPECT|NO_MODIFY|GEOM_SMALL_PASS)' guest.txt
+grep -q '^GEOM_SMALL_PASS' guest.txt

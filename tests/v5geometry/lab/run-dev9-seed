@@ -1,0 +1,31 @@
+#!/bin/bash
+set -eu
+W=$(cat dev9-dir)
+cd "$W/seed"
+sed "/^add('init', init.encode())/i add('seed', Path('seed').read_bytes())" "$root/tools/recovery_init.py" > recovery_init.py
+{
+    sed '/^mount -t xfs/,$d' "$root/tools/recovery_init.sh"
+    echo 'touch /XFS_DISPOSABLE_GUEST'
+    for pair in dec:vda bin:vdb; do
+        name=${pair%:*}; drive=${pair#*:}
+        shift=$(xfs_db -r -f -c 'sb 0' -c 'p agblklog inopblog' "$name" | awk -F ' = ' '{sum+=$2}END{print sum}')
+        last=$(xfs_db -r -f -c 'sb 0' -c 'p agcount' "$name" | awk -F ' = ' '{print $2-1}')
+        printf 'mount -t xfs -o rw,nouuid,nodev,nosuid /dev/%s /mnt\n' "$drive"
+        printf '/seed %s %s\n' "$shift" "$last"
+        printf 'umount /mnt\necho SEED_OK-%s\n' "$drive"
+    done
+    printf 'trap - EXIT\npoweroff -f\n'
+} > recovery_init.sh
+python3 recovery_init.py "$LINUX_MODULES" "$BUSYBOX" init.cpio
+timeout 900 qemu-system-x86_64 -accel tcg -vga none -display none -serial stdio -m 768 -cpu max -nic none -no-reboot \
+    -kernel "$LINUX_KERNEL" -initrd init.cpio -append 'console=ttyS0 panic=1' \
+    -drive file=dec,if=virtio,format=raw -drive file=bin,if=virtio,format=raw > seed.raw 2>&1
+tr -d '\r' < seed.raw > seed.txt
+test "$(grep -c '^SEED_OK-' seed.txt)" -eq 2
+for name in dec bin; do
+    xfs_repair -n -m 3200 -f "$name" > "$name.before-repair" 2>&1
+    for target in fragment truncate fault; do
+        xfs_db -r -f -c "path /last-ag/$target" -c 'p core.mode core.size core.forkoff v3.flags2 v3.inumber core.nblocks core.nextents' -c bmap "$name" >> "$name.seed-map"
+    done
+done
+echo PASS

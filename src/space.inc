@@ -1,15 +1,25 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
-/* Both free-space trees are logged through a dynamically sized prefix. Up to
- * 121 records fit after the 56-byte v5 header. Refuse splits before modifying
- * the disk. */
-#define SPACE_MAX 121
+/* A V5 allocation leaf fits 505 eight-byte records in a 4 KiB block.
+ * Support all on-disk leaf records; promotion of an allocation root is
+ * still refused before any home metadata is changed. */
+#define SPACE_MAX ((BS - 56U) / 8U)
 struct interval {
 	unsigned start, length;
 };
 struct ranges {
 	unsigned count;
-	struct interval item[SPACE_MAX + 1];
+	struct interval *item;
 };
+
+/* A full leaf plus one temporary insertion slot uses over 4 KiB.
+ * Keep this workspace off the kernel stack, including nested RMAP/BMAP
+ * operations. Scoped cleanup covers all validation and staging failures. */
+static void
+ranges_cleanup(struct ranges *ranges)
+{
+	if (ranges->item)
+		g_free(ranges->item);
+}
 
 /* CNTBT keys are (length,start), BNO keys are start alone. */
 static void
@@ -31,10 +41,19 @@ by_length(struct ranges *r)
 static int
 read_ranges(struct changes *c, uint8_t *agf, struct ranges *r, unsigned size)
 {
+	/* Validate the tail against this AG, including short final groups. */
+	uint64_t blocks = be64dec(c->ag + 8);
+	if (c->base >= blocks)
+		return EIO;
+	size = MIN((uint64_t)size, blocks - c->base);
+	if (be32dec(agf + 12) != size)
+		return EIO;
 	r->count = be16dec(c->bno + 6);
 	if (!r->count || r->count > SPACE_MAX ||
 	    r->count != be16dec(c->cnt + 6))
 		return EOPNOTSUPP;
+	if (r->item == NULL)
+		r->item = g_malloc((SPACE_MAX + 1) * sizeof(*r->item), M_WAITOK);
 	unsigned end = 0, total = 0;
 	for (unsigned i = 0; i < r->count; i++) {
 		uint8_t *p = c->bno + 56 + 8 * i;
@@ -47,7 +66,11 @@ read_ranges(struct changes *c, uint8_t *agf, struct ranges *r, unsigned size)
 	}
 	if (end != size)
 		return EOPNOTSUPP;
-	struct ranges sorted = *r;
+	struct ranges sorted __attribute__((cleanup(ranges_cleanup))) = {
+		.count = r->count,
+		.item = g_malloc(r->count * sizeof(*r->item), M_WAITOK)
+	};
+	memcpy(sorted.item, r->item, r->count * sizeof(*r->item));
 	by_length(&sorted);
 	for (unsigned i = 0; i < r->count; i++) {
 		uint8_t *p = c->cnt + 56 + 8 * i;
@@ -85,6 +108,8 @@ write_ranges(struct changes *c, uint8_t *agf, struct ranges *r)
 static int
 return_range(struct ranges *r, unsigned start, unsigned length)
 {
+	if (!length || length > UINT32_MAX - start || r->count > SPACE_MAX)
+		return EIO;
 	unsigned i = 0;
 	while (i < r->count && r->item[i].start < start)
 		i++;
@@ -114,9 +139,9 @@ return_range(struct ranges *r, unsigned start, unsigned length)
 /* Walk the fork backwards. Only initialized extents in this AG
  * with exact reverse mappings can be shortened or released. */
 static int
-trim_fork(struct changes *c, struct ranges *r, uint8_t *ip, unsigned used)
+trim_fork(struct volume *fs, struct changes *c, struct ranges *r, uint8_t *ip, uint64_t used)
 {
-	unsigned keep = howmany(c->newsize, BS),
+	uint64_t keep = howmany(c->newsize, BS),
 		 cursor = used - (c->right_disk ? 2
 				  : c->bm_disk	? 1
 						: 0),
@@ -125,7 +150,9 @@ trim_fork(struct changes *c, struct ranges *r, uint8_t *ip, unsigned used)
 
 	for (unsigned i = be64dec(ip + 24); i > 0; i--) {
 		uint8_t *ex = (c->bm ? c->bm + 72 : ip + CORE) + 16 * (i - 1);
-		uint64_t key = be64dec(ex), b = be64dec(ex + 8), disk = b >> 21;
+		uint64_t key = be64dec(ex), b = be64dec(ex + 8), disk;
+		if (extent_physical(fs, ex, &disk))
+			return EIO;
 		unsigned len = b & 0x1fffff;
 		if (!len || len > cursor || (key >> 63) || (key & 511) ||
 		    disk < c->base || disk - c->base >= be32dec(c->ag + 84))
@@ -153,7 +180,7 @@ trim_fork(struct changes *c, struct ranges *r, uint8_t *ip, unsigned used)
 		uint8_t *rec = c->rmap + 56 + 24 * j;
 		if (left) {
 			be32enc(rec + 4, left);
-			be64enc(ex + 8, (disk << 21) | left);
+			extent_store(fs, ex, disk, left);
 		} else {
 			memmove(rec, rec + 24, 24 * (nr - j - 1));
 			memset(c->rmap + 56 + 24 * (--nr), 0, 24);

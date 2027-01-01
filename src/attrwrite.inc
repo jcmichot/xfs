@@ -3,11 +3,11 @@
  * byte-for-byte, including SGI ACLs in the root namespace.
  */
 static int
-attr_commit(struct volume *fs, struct node *n, uint8_t *ip, uint8_t *page)
+attr_commit(struct volume *fs, struct node *n, uint8_t *ip, uint8_t *page,
+    uint64_t block)
 {
 	unsigned pos = fs->next, tid = 0x0f000000 + pos;
 	uint64_t lsn = ((uint64_t)fs->cycle << 32) | pos;
-	uint64_t block = n->ino / 8;
 	unsigned off = CORE + 8U * ip[82],
 		 bytes = ip[82] ? be16dec(ip + off) : 0;
 	uint8_t *h = g_malloc(BS, M_WAITOK);
@@ -20,7 +20,7 @@ attr_commit(struct volume *fs, struct node *n, uint8_t *ip, uint8_t *page)
 	unsigned regions = bytes ? 3 : 2;
 	le32enc(p + 12, regions);
 	uint8_t *format = p + 16 + 12;
-	p = creation_item(p + 16, tid, ip, 0);
+	p = creation_item(p + 16, tid, ip, block, 0);
 	if (bytes) {
 		le16enc(format + 2, 3);
 		le32enc(format + 4, 0x41);
@@ -69,7 +69,9 @@ attr_change(struct vnode *vp, int ns, const char *name, struct uio *u,
 	if ((e = xw_drain(vp, true)))
 		return e;
 	uint8_t *page = NULL;
-	uint64_t block = n->ino / 8;
+	uint64_t block;
+	if (physical(fs, n->ino >> 3, &block))
+		return EIO;
 	sx_xlock(&fs->inode_lock);
 	e = EIO;
 	if (fs->failed || block >= fs->agsize ||
@@ -151,7 +153,7 @@ attr_change(struct vnode *vp, int ns, const char *name, struct uio *u,
 	be64enc(ip + 40, ((uint64_t)ts.tv_sec + 2147483648ULL) * 1000000000 +
 			     ts.tv_nsec);
 	be64enc(ip + 104, be64dec(ip + 104) + 1);
-	e = attr_commit(fs, n, ip, page);
+	e = attr_commit(fs, n, ip, page, block);
 	if (!e) {
 		memcpy(n->data, ip, 512);
 		n->forklen = fork;

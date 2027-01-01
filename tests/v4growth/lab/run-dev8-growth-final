@@ -1,0 +1,28 @@
+#!/bin/bash
+set -eu
+v=$1
+W=$(cat dev8-dir)
+base=$(echo "$T"/freespace.????????)
+build=$(cat "$v-normal.out")
+cd "$W/final-growth"
+iso="$v-growth.iso-root"
+mkdir -p "$iso"
+cp -a "$base/$v-normal.iso-root/." "$iso/"
+cp "$build/xfs.ko" "$iso/xfs.ko"
+cp "bmap-growth-$v" "$iso/bmap-growth"
+cp "$root/tests/v4growth/guest.sh" "$iso/test"
+genisoimage -quiet -R -b boot/cdboot -no-emul-boot -o "$v-growth.iso" "$iso"
+timeout 1200 qemu-system-x86_64 -accel tcg -vga none -display none -serial stdio -m 768 -cpu max -nic none -no-reboot \
+    -boot d -cdrom "$v-growth.iso" \
+    -drive "file=dec-$v,if=virtio,format=raw" \
+    -drive "file=bin-$v,if=virtio,format=raw" > "$v-growth.raw" 2>&1
+tr -d '\r' < "$v-growth.raw" > "$v-growth.txt"
+grep -E '^(CREATED|BMAP_GROWTH_OK|BMAP_VOLUME_OK|BMAP_BOTH_PASS)' "$v-growth.txt"
+grep -q '^BMAP_BOTH_PASS' "$v-growth.txt"
+for spec in dec:18 bin:31; do
+    name=${spec%:*}
+    last_ag=${spec#*:}
+    xfs_repair -n -m 3200 -f "$name-$v" > "$name-$v.repair" 2>&1
+    xfs_db -r -f -c "path /d$last_ag/growth-bmap" -c 'p core.format core.nextents core.nblocks u.bmbt.level u.bmbt.numrecs' "$name-$v" > "$name-$v.bmap"
+    echo "DEBIAN_GROWTH_OK $name-$v"
+done

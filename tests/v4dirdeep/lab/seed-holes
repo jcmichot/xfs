@@ -1,0 +1,43 @@
+#!/bin/bash
+set -eu
+. ./env
+W=$(cat dev12-dir)
+. "$here/guests.sh"
+cd "$W"
+image=bin-holes; log=holes-linux
+mkdir "$log"
+cp "$root/tools/recovery_init.py" "$log/recovery_init.py"
+{
+    sed '/^mount -t xfs/,$d' "$root/tools/recovery_init.sh"
+    echo 'touch /XFS_DISPOSABLE_GUEST'
+    echo 'mount -t xfs -o rw,nouuid,nodev,nosuid /dev/vda /mnt'
+    python3 - <<'PY'
+mask=(1<<64)-1
+
+def mix(value):
+    value &= mask
+    value ^= value >> 30
+    value = value * 0xbf58476d1ce4e5b9 & mask
+    value ^= value >> 27
+    value = value * 0x94d049bb133111eb & mask
+    return value ^ (value >> 31)
+
+for index in range(1000,1200):
+    name=f'seed-{index:08d}-'
+    state=mix(index+1)
+    for pos in range(len(name),220):
+        state=mix(state+pos+1)
+        name+=chr(ord('a')+state%26)
+    print(f'rm /mnt/d31/{name}')
+PY
+    echo 'umount /mnt'
+    echo 'echo HOLES_DONE'
+    printf 'trap - EXIT\npoweroff -f\n'
+} > "$log/recovery_init.sh"
+python3 "$log/recovery_init.py" "$LINUX_MODULES" "$BUSYBOX" "$log/init.cpio"
+boot=(-kernel "$LINUX_KERNEL" -initrd "$log/init.cpio" -append 'console=ttyS0 panic=1')
+guest "$log" '' "$image"
+grep '^HOLES_DONE' "$log.txt"
+xfs_repair -n -m 2800 -f "$image" >"$log.repair" 2>&1
+python3 "$root/tests/v4dirdeep/audit.py" "$image" /d31 > "$log.audit"
+echo PASS

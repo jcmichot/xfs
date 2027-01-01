@@ -24,14 +24,16 @@ static int replay_rename(struct volume *fs, struct node *n, const uint8_t *d,
 		return EIO;
 	unsigned bytes = fork[last], kind = fork[last + 3 + bytes];
 	uint32_t child = be32dec(fork + last + 4 + bytes);
-	if (child < 136 || child / 8 >= fs->agsize || (kind != 1 && kind != 2))
+	if (!namespace_inode(fs, child) || child / 8 >= fs->agsize || (kind != 1 && kind != 2))
 		return EIO;
 	const uint8_t *name = fork + last + 3;
 	if (memchr(name, 0, bytes) || memchr(name, '/', bytes) ||
 	    (bytes == 1 && name[0] == '.') ||
 	    (bytes == 2 && !memcmp(name, "..", 2)))
 		return EIO;
-	uint64_t block = n->ino / 8;
+	uint64_t block;
+	if (physical(fs, n->ino >> 3, &block))
+		return EIO;
 	uint8_t *page;
 	int e = read_block(fs, block, &page);
 	if (e)
@@ -39,6 +41,10 @@ static int replay_rename(struct volume *fs, struct node *n, const uint8_t *d,
 	uint8_t *ip = page + 512 * (n->ino % 8);
 	const uint8_t *old = n->data + CORE;
 	struct componentname from = {0}, to = {0};
+	/* componentname requires writable pointers. Copy the length-prefixed
+	 * names (at most 255 bytes) instead of casting away const from the
+	 * inode or journal image. */
+	char from_name[256], to_name[256];
 	e = EIO;
 	for (off = 6; off < n->size; off += 8 + old[off]) {
 		if (off + 8 > n->size || off + 8 + old[off] > n->size)
@@ -46,14 +52,18 @@ static int replay_rename(struct volume *fs, struct node *n, const uint8_t *d,
 		if (be32dec(old + off + 4 + old[off]) == child) {
 			if (from.cn_namelen)
 				goto out;
-			from.cn_nameptr = (char *)old + off + 3;
 			from.cn_namelen = old[off];
+			memcpy(from_name, old + off + 3, from.cn_namelen);
+			from_name[from.cn_namelen] = '\0';
+			from.cn_nameptr = from_name;
 		}
 	}
-	to.cn_nameptr = (char *)name;
+	memcpy(to_name, name, bytes);
+	to_name[bytes] = '\0';
+	to.cn_nameptr = to_name;
 	to.cn_namelen = bytes;
-	if (!from.cn_namelen || erase_name(ip, &from, child, kind == 2) ||
-	    insert_name(ip, &to, child, kind == 2))
+	if (!from.cn_namelen || erase_name(ip, &from, child, kind) ||
+	    insert_name(ip, &to, child, kind))
 		goto out;
 	be64enc(ip + 40, le64dec(d + 160));
 	be64enc(ip + 48, be64dec(ip + 40));
@@ -68,7 +78,7 @@ static int replay_rename(struct volume *fs, struct node *n, const uint8_t *d,
 	le32enc(p + 4, 40);
 	le32enc(p + 8, tid);
 	le32enc(p + 12, 3);
-	p = creation_item(p + 16, tid, ip, be64dec(ip + 56));
+	p = creation_item(p + 16, tid, ip, block, be64dec(ip + 56));
 	e = finish_transaction(fs, h, p, tid, 3);
 	if (!e) {
 		be64enc(ip + 112, lsn);
@@ -135,9 +145,11 @@ static int replay_layout(struct volume *fs, const uint8_t *header)
 	uint64_t ino = le64dec(d + 68);
 	struct node *n = NULL;
 	e = EIO;
-	if (memcmp(raw, header, 512) || ino < 128 || ino / 8 >= fs->blocks ||
-	    (!candidate && ino / 8 >= fs->agsize) ||
-	    owner_check(fs, ino / 8, 1, (uint64_t)-7, 0) ||
+	uint64_t inode_block;
+	if (memcmp(raw, header, 512) || ino < 128 ||
+	    physical(fs, ino >> 3, &inode_block) ||
+	    (!candidate && inode_block >= fs->agsize) ||
+	    owner_check(fs, inode_block, 1, (uint64_t)-7, 0) ||
 	    load_inode(fs, ino, &n))
 		goto out;
 	if (n->data[82] || be64dec(n->data + 120) != 24 ||
@@ -149,11 +161,11 @@ static int replay_layout(struct volume *fs, const uint8_t *header)
 	fs->replay = raw;
 	if (candidate && (be16dec(n->data + 2) & S_IFMT) == S_IFDIR)
 		e = replay_reservation(fs, n, d, len, ops);
-	else if (ino / 8 >= fs->agsize || (candidate && ops != 22 && ops != 24))
+	else if (inode_block >= fs->agsize || (candidate && ops != 22 && ops != 24))
 		e = EOPNOTSUPP;
 	else if (ops == 6 && (be16dec(n->data + 2) & S_IFMT) == S_IFDIR)
 		e = replay_rename(fs, n, d, len);
-	else if (ops != 6 && len >= 1024 && ino >= 136 &&
+	else if (ops != 6 && len >= 1024 && namespace_inode(fs, ino) &&
 		 (be16dec(n->data + 2) & S_IFMT) == S_IFREG &&
 		 (n->data[5] == EXTENTS || n->data[5] == BTREE) &&
 		 be32dec(n->data + 16) == 1 && le64dec(d + 176) < n->size &&
@@ -173,7 +185,7 @@ static int replay_layout(struct volume *fs, const uint8_t *header)
 				fs->freeblocks = be64dec(c.ag + 144);
 		}
 		release_changes(fs, c, e);
-	} else if (ops == 16 && len >= 1024 && ino >= 136 &&
+	} else if (ops == 16 && len >= 1024 && namespace_inode(fs, ino) &&
 		   n->data[5] == EXTENTS &&
 		   (be16dec(n->data + 2) & S_IFMT) == S_IFREG &&
 		   be32dec(n->data + 16) == 1) {
@@ -211,7 +223,7 @@ static int replay_layout(struct volume *fs, const uint8_t *header)
 		fs->replay = NULL;
 		/* load_inode cached the pre-commit block. Refresh it before
 		 * mount. */
-		uint64_t b = ino / 8;
+		uint64_t b = inode_block;
 		uint8_t *page;
 		e = read_block(fs, b, &page);
 		if (!e) {

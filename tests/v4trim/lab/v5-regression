@@ -1,0 +1,58 @@
+#!/bin/bash
+# Native formatter and standard V5 operations, from the final build.
+set -eu
+. ./env
+W=$(cat dev13-dir)
+root=$W/alpha
+here=$root/tests/freespace
+. "$here/guests.sh"
+# Same constrained host settings as the V4 tests.
+guest() {
+    local log=$1 mode=$2 file
+    shift 2
+    local drives=()
+    for file in "$@"; do
+        [[ $file =~ ^[a-z0-9.-]+$ && -f $file && ! -L $file ]] || exit 10
+        drives+=(-drive "file=$file,if=virtio,format=raw$mode")
+    done
+    timeout 900 qemu-system-x86_64 -accel tcg,tb-size=16 -vga none -display none \
+        -serial stdio -m "${XFS_GUEST_MEMORY:-192}" -cpu max -nic none -no-reboot \
+        "${boot[@]}" "${drives[@]}" >"$log.raw" 2>&1
+    tr -d '\r' <"$log.raw" >"$log.txt"
+}
+. "$root/tests/v4trim/lab/graft-guest"
+cd "$W"
+for v in ${XFS_TEST_VERSIONS:-14.5 15.2}; do
+    sys=$D/vm$v
+    build=$(cat "$W/build-$v.out")
+    image=v5-native-$v
+    test ! -e "$image"
+    truncate -s 21990266109952 "$image"
+    bsd_guest v5-small "$image-guest" "$build" DONE_V5SMALL "$image"
+    xfs_repair -n -m 3200 -f "$image" >"$image.repair" 2>&1
+    python3 "$root/tests/large/mapcheck.py" "$image" > "$image.map"
+    xfs_db -r -f -c 'sb 0' -c 'p dblocks agblocks agcount' "$image" > "$image.geometry"
+    last_ag=$(awk '/^agcount = /{print $3-1}' "$image.geometry")
+    xfs_db -r -f -c "agf $last_ag" -c 'p seqno length freeblks longest' "$image" >> "$image.geometry"
+    grep -q '^length = 8192$' "$image.geometry"
+    rm -rf "$image-guest.iso" "$image-guest.iso-root"
+    # Verify an independent Linux read-only mount of each clean image
+    # before moving to the next version. Never attach a real drive.
+    log=$image-linux
+    mkdir "$log"
+    cp "$root/tools/recovery_init.py" "$log/recovery_init.py"
+    {
+        sed '/^mount -t xfs/,$d' "$root/tools/recovery_init.sh"
+        echo 'touch /XFS_DISPOSABLE_GUEST'
+        sed 's/for drive in vda vdb;/for drive in vda;/' "$root/tests/large/linux-check.sh"
+        printf '\ntrap - EXIT\npoweroff -f\n'
+    } > "$log/recovery_init.sh"
+    python3 "$log/recovery_init.py" "$LINUX_MODULES" "$BUSYBOX" "$log/init.cpio"
+    boot=(-kernel "$LINUX_KERNEL" -initrd "$log/init.cpio" -append 'console=ttyS0 panic=1')
+    guest "$log" ',readonly=on' "$image"
+    grep '^VERIFIED-vda' "$log.txt"
+    rm -rf "$log"
+    if [[ ${XFS_KEEP_IMAGES:-0} == 0 && -f $image && ! -L $image ]]; then rm -- "$image"; fi
+    echo PASS "$v"
+done
+echo PASS

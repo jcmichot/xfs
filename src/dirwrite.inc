@@ -56,13 +56,17 @@ finish_block(struct block_image *b)
 static int
 promote_dir(struct volume *fs, struct node *parent, uint8_t *dir,
 	    struct changes *c, struct block_image *b, struct componentname *cn,
-	    uint64_t ino, bool directory)
+	    uint64_t ino, unsigned type)
 {
 	uint8_t *fork = dir + CORE, *updated;
-	if (parent->size < 6 || parent->size > 512 - CORE || fork[1])
-		return EOPNOTSUPP;
+	unsigned offset;
+	int e = shortform_validate(dir, &offset);
+	if (e)
+		return e;
+	unsigned width = fork[1] ? 8 : 4;
+	c->directory_page = true;
 	c->shrink = false;
-	int e = layout_prepare(fs, parent, c, 1, &updated, &b->disk);
+	e = layout_prepare(fs, parent, c, 1, &updated, &b->disk);
 	if (e)
 		return e;
 	b->page = g_malloc(BS, M_WAITOK);
@@ -74,29 +78,29 @@ promote_dir(struct volume *fs, struct node *parent, uint8_t *dir,
 	memcpy(b->page + 24, fs->uuid, 16);
 	be64enc(b->page + 40, parent->ino);
 	if ((e = add_record(b, parent->ino, (const uint8_t *)".", 1, 2)) ||
-	    (e = add_record(b, be32dec(fork + 2), (const uint8_t *)"..", 2, 2)))
+	    (e = add_record(b, shortform_get_inode(fork + 2, width), (const uint8_t *)"..", 2, 2)))
 		return e;
-	unsigned at = 6;
+	unsigned at = 2 + width;
 	for (unsigned i = 0; i < fork[0]; i++) {
-		if (at + 8 > parent->size || at + 8 + fork[at] > parent->size)
+		if (at + 4 + width > parent->size || at + 4 + width + fork[at] > parent->size)
 			return EIO;
 		unsigned len = fork[at];
 		uint8_t *entry = fork + at;
 		if (len == cn->cn_namelen &&
 		    !memcmp(entry + 3, cn->cn_nameptr, len))
 			return EEXIST;
-		if ((e = add_record(b, be32dec(entry + 4 + len), entry + 3, len,
+		if ((e = add_record(b, shortform_get_inode(entry + 4 + len, width), entry + 3, len,
 				    entry[3 + len])))
 			return e;
-		at += 8 + len;
+		at += 4 + width + len;
 	}
 	if (at != parent->size)
 		return EIO;
 	if ((e = add_record(b, ino, (const uint8_t *)cn->cn_nameptr,
-			    cn->cn_namelen, directory ? 2 : 1)))
+			    cn->cn_namelen, type)))
 		return e;
 	finish_block(b);
-	memset(fork, 0, 512 - CORE);
+	memset(fork, 0, root_space(dir));
 	memcpy(fork, updated + CORE, 16);
 	dir[5] = EXTENTS;
 	be64enc(dir + 24, 1);
@@ -109,8 +113,9 @@ promote_dir(struct volume *fs, struct node *parent, uint8_t *dir,
  * the first data block of a leaf-format directory as a block directory. */
 static int
 edit_block(struct volume *fs, struct node *dir, struct block_image *b,
-	   struct componentname *cn, uint64_t ino, bool directory,
-	   bool deleting, struct componentname *rename_to)
+	   struct componentname *cn, uint64_t ino, unsigned type,
+	   bool deleting, struct componentname *rename_to, uint64_t replace_ino,
+	   unsigned replace_type)
 {
 	uint8_t *old = NULL;
 	if (dir->size != BS || dir->count != 1 ||
@@ -133,7 +138,7 @@ edit_block(struct volume *fs, struct node *dir, struct block_image *b,
 	b->pos = 64;
 	b->leaf = BS - 8;
 	unsigned end = BS - 8 - count * 8, live = 0;
-	bool found = false;
+	bool found = false, replaced = false;
 	for (unsigned pos = 64; pos < end;) {
 		uint8_t *r = old + pos;
 		bool unused = be16dec(r) == 0xffff;
@@ -153,9 +158,16 @@ edit_block(struct volume *fs, struct node *dir, struct block_image *b,
 					goto out;
 				}
 				if (found || be64dec(r) != ino ||
-				    r[9 + r[8]] != (directory ? 2 : 1))
+				    r[9 + r[8]] != (type))
 					goto out;
 				found = true;
+			} else if (rename_to && replace_ino &&
+			    r[8] == rename_to->cn_namelen &&
+			    !memcmp(r + 9, rename_to->cn_nameptr, r[8])) {
+				if (replaced || be64dec(r) != replace_ino ||
+				    r[9 + r[8]] != replace_type)
+					goto out;
+				replaced = true;
 			} else {
 				int err = add_record(b, be64dec(r), r + 9, r[8],
 						     r[9 + r[8]]);
@@ -167,7 +179,8 @@ edit_block(struct volume *fs, struct node *dir, struct block_image *b,
 		}
 		pos += step;
 	}
-	if (live != count - stale || found != deleting)
+	if (live != count - stale || found != deleting ||
+	    replaced != (replace_ino != 0))
 		goto out;
 	if (rename_to) {
 		cn = rename_to;
@@ -175,7 +188,7 @@ edit_block(struct volume *fs, struct node *dir, struct block_image *b,
 	}
 	if (!deleting &&
 	    (e = add_record(b, ino, (const uint8_t *)cn->cn_nameptr,
-			    cn->cn_namelen, directory ? 2 : 1)))
+			    cn->cn_namelen, type)))
 		goto out;
 	finish_block(b);
 	e = 0;

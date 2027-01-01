@@ -1,0 +1,30 @@
+#!/bin/bash
+set -eu
+. ./env
+W=$(cat dev12-dir)
+. "$here/guests.sh"
+# First fixture creation succeeded but TMPDIR was not set. Seed these
+# specific new regular files in place, then copy their sparse ranges.
+fixture=$(sed -n 's/^Disposable fixtures in //p' "$W/v4-matrix/mkfs.txt")
+[[ $fixture =~ ^/tmp/freespace\.[A-Za-z0-9]{8}$ ]]
+cd "$fixture"
+gcc -O2 -Wall -Werror -static "$here/seed.c" -o ../seed-dev12
+# linux_guest reads ../seed, so use a separate work directory inside W.
+cd "$W/v4-matrix"
+mkdir inputs
+cp --sparse=always "$fixture/dec" "$fixture/bin" inputs/
+cp /tmp/seed-dev12 seed
+cd inputs
+gcc -O2 -Wall -Werror -static "$root/tests/dir2/dir2.c" -o dir2
+linux_guest seed prepare '' READY- 2 dec bin
+python3 - "$root" <<'PY'
+import sys
+sys.path.insert(0,sys.argv[1]+'/tests/inobt')
+from clone import clone
+for name in ('dec','bin'):
+    for version in ('14.5','15.2'):
+        clone(name,'-'+version)
+        clone(name,'-fault-'+version)
+PY
+rm -- dec bin
+echo PASS

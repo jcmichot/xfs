@@ -1,0 +1,41 @@
+#!/bin/bash
+set -eu
+v=$1
+G=$(cat geom7-dir)
+base=$(echo "$T"/freespace.????????)
+v5base=$(echo "$T"/v5linux6.????????)
+leaf="$G/$v/linux-v5"
+iso="$G/$v/linux-v5-iso-root"
+mkdir "$leaf" "$iso"
+cp -a "$base/$v-normal.iso-root/." "$iso/"
+case "$v" in
+    14.5) binary=repair-port/xfs_repair;;
+    15.2) binary=repair-port/build15/xfs_repair;;
+esac
+cp "$binary" "$iso/xfs_repair"
+cp alpha/tests/geom/guest-linux-v5.sh "$iso/test"
+genisoimage -quiet -R -b boot/cdboot -no-emul-boot -o "$G/$v/linux-v5.iso" "$iso"
+names=(linux-v5-20TB linux-v5-20TiB)
+inputs=("$v5base/linux-15.2" "$v5base/linux-14.5")
+args=()
+for i in 0 1; do
+    src=${inputs[i]}
+    f="$leaf/${names[i]}"
+    test -f "$src" && test ! -L "$src" && test ! -e "$f"
+    cp --sparse=always -- "$src" "$f"
+    python3 alpha/tests/geom/corrupt-agf.py "$f" --last-ag |tee "$f.injection"
+    status=0
+    xfs_repair -n -m 3500 -f "$f" > "$f.before-repair" 2>&1 || status=$?
+    test "$status" = 1
+    args+=(-drive "file=$f,if=virtio,format=raw")
+done
+timeout 1200 qemu-system-x86_64 -accel tcg -vga none -display none -serial stdio -m 4096 -cpu max -nic none -no-reboot \
+    -boot d -cdrom "$G/$v/linux-v5.iso" "${args[@]}" > "$G/$v/linux-v5.raw" 2>&1
+tr -d '\r' < "$G/$v/linux-v5.raw" > "$G/$v/linux-v5.txt"
+grep -E '^(BEGIN_LINUX_V5|LINUX_V5_DIRTY_RC|GEOM_LINUX_V5_REPAIRED|GEOM_LINUX_V5_PASS)' "$G/$v/linux-v5.txt"
+grep -q '^GEOM_LINUX_V5_PASS' "$G/$v/linux-v5.txt"
+for name in "${names[@]}"; do
+    xfs_repair -n -m 3500 -f "$leaf/$name" > "$leaf/$name.after-repair" 2>&1
+    python3 alpha/tests/large/mapcheck.py "$leaf/$name" > "$leaf/$name.payloads"
+    echo "DEBIAN_REPAIR_OK $v $name"
+done

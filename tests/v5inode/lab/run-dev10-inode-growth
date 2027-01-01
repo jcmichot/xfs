@@ -1,0 +1,39 @@
+#!/bin/bash
+set -eu
+version=$1
+case "$version" in 14.5) name=dec; ag=22;; 15.2) name=bin; ag=28;; *) exit 2;; esac
+sys=$D/vm$version
+W=$(cat dev10-dir)
+. "$here/guests.sh"
+here=$root/tests/v5inode
+cd "$W/independent"
+bsd_guest grow "$version-grow" "$W/independent/build-$version" DONE_grow "$name"
+offline "$name"
+mv "$name.repair" "$name.grow-repair"
+xfs_db -r -f -c "agi $ag" -c 'p count freecount root level free_root free_level' \
+   -c 'addr root' -c p -c "agi $ag" -c 'addr free_root' -c p "$name" > "$name.grow-trees"
+grep -q '^count = 192$' "$name.grow-trees"
+grep -q '^freecount = 63$' "$name.grow-trees"
+rm -rf "$version-grow.iso" "$version-grow.iso-root"
+log="$version-linux-check"
+mkdir "$log"
+cp "$root/tools/recovery_init.py" "$log/recovery_init.py"
+{
+    sed '/^mount -t xfs/,$d' "$root/tools/recovery_init.sh"
+    cat <<'SCRIPT'
+mount -t xfs -o ro,nouuid,norecovery,nodev,nosuid /dev/vda /mnt
+test -f /mnt/last-ag/newchunk
+test -f /mnt/last-ag/lastfree
+test -f /mnt/last-ag/recycled
+test ! -e /mnt/last-ag/l000
+umount /mnt
+echo INODE_LINUX_PASS
+trap - EXIT
+poweroff -f
+SCRIPT
+} > "$log/recovery_init.sh"
+python3 "$log/recovery_init.py" "$LINUX_MODULES" "$BUSYBOX" "$log/init.cpio"
+boot=(-kernel "$LINUX_KERNEL" -initrd "$log/init.cpio" -append 'console=ttyS0 panic=1')
+guest "$log" ',readonly=on' "$name"
+grep '^INODE_LINUX_PASS' "$log.txt"
+echo PASS

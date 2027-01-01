@@ -7,7 +7,7 @@ xfs_deallocate(struct vop_deallocate_args *ap)
 	struct node *n = NODE(vp);
 	struct volume *fs = VOL(vp);
 	off_t off = *ap->a_offset, len = *ap->a_len;
-	if (!ap->a_cred || ap->a_cred->cr_uid || !write_slot(vp))
+	if (VOL(vp)->v4 || !ap->a_cred || ap->a_cred->cr_uid || !write_slot(vp))
 		return EACCES;
 	if (n->data[5] != BTREE || VOP_ISLOCKED(vp) != LK_EXCLUSIVE ||
 	    off < 0 || len <= 0 || off % BS || len % BS ||

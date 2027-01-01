@@ -1,0 +1,27 @@
+#!/bin/bash
+set -eu
+v=$1
+W=$(cat dev8-dir)
+base=$(echo "$T"/freespace.????????)
+build=$(cat "$v-normal.out")
+case "$v" in 14.5) file=dec; last_ag=18;; 15.2) file=bin; last_ag=31;; esac
+cd "$W/growth"
+test ! -e "internal-$v"
+cp --sparse=always "$base/$file" "internal-$v"
+iso="$v-internal.iso-root"
+mkdir -p "$iso"
+cp -a "$base/$v-normal.iso-root/." "$iso/"
+cp "$build/xfs.ko" "$iso/xfs.ko"
+cp "bmap-growth-$v" "$iso/bmap-growth"
+cp "$root/tests/v4growth/guest-internal.sh" "$iso/test"
+genisoimage -quiet -R -b boot/cdboot -no-emul-boot -o "$v-internal.iso" "$iso"
+timeout 1800 qemu-system-x86_64 -accel tcg -vga none -display none -serial stdio -m 768 -cpu max -nic none -no-reboot \
+    -boot d -cdrom "$v-internal.iso" -drive "file=internal-$v,if=virtio,format=raw" > "$v-internal.raw" 2>&1
+tr -d '\r' < "$v-internal.raw" > "$v-internal.txt"
+grep -E '^(CREATED|BMAP_GROWTH_OK|BMAP_INTERNAL_PASS)' "$v-internal.txt"
+grep -q '^BMAP_INTERNAL_PASS' "$v-internal.txt"
+xfs_repair -n -m 3200 -f "internal-$v" > "internal-$v.repair" 2>&1
+xfs_db -r -f -c "path /d$last_ag/growth-bmap" -c 'p core.format core.nextents core.nblocks u.bmbt.level u.bmbt.numrecs' "internal-$v" > "internal-$v.bmap"
+grep -q '^u.bmbt.numrecs = 2$' "internal-$v.bmap"
+python3 "$root/tests/v4growth/physical.py" "internal-$v" "$last_ag" 35000 > "internal-$v.physical"
+echo DEBIAN_INTERNAL_PASS

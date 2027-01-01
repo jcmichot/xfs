@@ -1,0 +1,27 @@
+#!/bin/bash
+set -eu
+version=$1
+sys=$D/vm$version
+W=$(cat dev9-dir)
+build=$(cat "$version-fault.out")
+. "$here/guests.sh"
+here=$root/tests/v5geometry
+cd "$W/fault"
+bsd_guest fault "$version-fault" "$build" DONE_FAULT "dec-$version" "bin-$version"
+rm -f "$version-fault.iso"
+rm -rf "$version-fault.iso-root"
+log="$version-linux-replay"
+mkdir "$log"
+cp "$root/tools/recovery_init.py" "$log/recovery_init.py"
+{
+    sed '/^mount -t xfs/,$d' "$root/tools/recovery_init.sh"
+    echo 'touch /XFS_DISPOSABLE_GUEST'
+    cat "$here/replay.sh"
+    printf 'trap - EXIT\npoweroff -f\n'
+} > "$log/recovery_init.sh"
+python3 "$log/recovery_init.py" "$LINUX_MODULES" "$BUSYBOX" "$log/init.cpio"
+boot=(-kernel "$LINUX_KERNEL" -initrd "$log/init.cpio" -append 'console=ttyS0 panic=1')
+guest "$log" '' "dec-$version" "bin-$version"
+test "$(grep -c '^REPLAY_OK-' "$log.txt")" -eq 2
+offline "dec-$version" "bin-$version"
+echo PASS

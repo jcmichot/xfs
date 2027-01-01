@@ -1,0 +1,57 @@
+#!/bin/bash
+set -eu
+. ./env
+W=$(cat dev12-dir)
+. "$here/guests.sh"
+v=$1; sys=$D/vm$v
+case $v in 14.5) prefix=a14; index=569; length=20;;15.2) prefix=a15; index=52; length=22;;*) exit 2;;esac
+cd "$W"
+image="promotion-fault-$v"
+if [[ ${2:-} != replay-only ]]; then
+python3 - "$root" "$v" <<'PY'
+import sys
+sys.path.insert(0,sys.argv[1]+'/tests/inobt')
+from clone import clone
+clone('promotion','-fault-'+sys.argv[2])
+PY
+here=$W; log="$image-guest"
+cat > "$log.sh" <<GUEST
+#!/bin/sh
+set -eu
+test -f /XFS_DISPOSABLE_GUEST
+export PATH=/bin:/sbin:/rescue
+kldload /xfs.ko
+mount -t xfs -o rw,v4write,stopcommit /dev/vtbd0 /mnt
+/exercise fault-create $prefix 18 32 $index $length
+echo DONE_CHAIN_FAULT
+GUEST
+bsd_guest "$log" "$log" "$W/promotion-fault-build-$v" DONE_CHAIN_FAULT "$image"
+rm -rf "$log.iso-root" "$log.iso"
+else
+    # The first harness expected a single-record COMMIT marker. The
+    # chain emitter instead returned EIO after writing several records.
+    grep -q "^EXPECTED_COMMIT_STOP" "$image-guest.txt"
+    grep -q "valuable metadata changes" "$image.unexpected-repair"
+    rm -rf "$image-guest.iso-root" "$image-guest.iso"
+fi
+log="$image-replay"
+mkdir "$log"
+sed "/^add('init', init.encode())/i add('deep', Path('deep-fault-linux').read_bytes())" "$root/tools/recovery_init.py" >"$log/recovery_init.py"
+{
+    sed '/^mount -t xfs/,$d' "$root/tools/recovery_init.sh"
+    echo 'touch /XFS_DISPOSABLE_GUEST'
+    echo 'mount -t xfs -o rw,nouuid,nodev,nosuid /dev/vda /mnt'
+    echo "/deep fault-read $prefix 18 32 $index $length"
+    echo '/deep enumerate seed 18 32 175000 20'
+    echo 'umount /mnt'
+    echo 'echo REPLAY_DONE'
+    printf 'trap - EXIT\npoweroff -f\n'
+} > "$log/recovery_init.sh"
+python3 "$log/recovery_init.py" "$LINUX_MODULES" "$BUSYBOX" "$log/init.cpio"
+boot=(-kernel "$LINUX_KERNEL" -initrd "$log/init.cpio" -append 'console=ttyS0 panic=1')
+guest "$log" '' "$image"
+grep '^REPLAY_DONE' "$log.txt"
+xfs_repair -n -m 2800 -f "$image" >"$image.repair" 2>&1
+xfs_db -r -f -c 'path /d18' -c 'dblock 8388608' -c 'p nhdr.count nhdr.level' "$image" >"$image.geometry"
+grep -qx 'nhdr.level = 2' "$image.geometry"
+echo PASS

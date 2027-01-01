@@ -9,7 +9,7 @@ fill_hole(struct vnode *vp, struct uio *u)
 	struct node *n = NODE(vp);
 	uint64_t start = u->uio_offset, end = start + u->uio_resid;
 	unsigned skip = start % BS, total = howmany(skip + u->uio_resid, BS);
-	if (end > (1ULL << 40) || u->uio_resid > 1024 * 1024)
+	if (end > INT64_MAX || u->uio_resid > 1024 * 1024)
 		return EFBIG;
 	int e = xw_drain(vp, true);
 	if (e)

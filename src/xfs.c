@@ -88,7 +88,11 @@ SYSCTL_U64(_vfs_xfs, OID_AUTO, index_blocks, CTLFLAG_RD, &index_blocks, 0,
 #define LOCAL 1
 #define EXTENTS 2
 #define XROOT 0x58465342U /* XFSB */
+struct node;
 struct volume {
+	/* Inodes detached from the namespace but still referenced. The
+	 * list and the corresponding on-disk AGI chains use inode_lock. */
+	struct node *orphans;
 	struct sx inode_lock;
 	bool failed;
 	uint32_t next, prev, cycle;
@@ -101,20 +105,31 @@ struct volume {
 
 	unsigned bs, dirbs;
 	bool reflink;
+	bool v4, ftype, v4write;
 	struct cache *cache;
 	struct g_consumer *cp;
 	struct vnode *dev;
 	uint64_t root, blocks, freeblocks, logstart;
+	/* On Linux, ordinary inodes can share the root's first inode block.
+	 * Protect the actual internal inode numbers, not the whole block. */
+	uint64_t private_ino[5];
 	uint32_t logblocks;
 	uint32_t agsize, agcount, isize;
- uint32_t dir_ag; /* Directory placement, protected by inode_lock. */
+	uint32_t dir_ag; /* Directory placement, protected by inode_lock. */
+	/* Advisory V4 INOBT chunk hints. The caller must revalidate every
+	 * hint through the current tree; no physical pointers are cached. */
+	struct {
+		uint32_t allocation_group_plus_one;
+		uint32_t chunk_start_inode;
+	} v4_inode_hints[64];
 	unsigned aglog, inoplog;
 	uint8_t uuid[16], log_uuid[16];
 };
 struct node {
 	struct timespec pending_time;
 	unsigned pending, dirty_count;
-	bool removed, home_dirty;
+	bool removed, home_dirty, orphan;
+	struct node *orphan_next;
 	uint64_t dirty_first, dirty_disk;
 	uint64_t ino, size;
 	uint64_t count;
@@ -123,6 +138,17 @@ struct node {
 };
 #define NODE(v) ((struct node *)(v)->v_data)
 #define VOL(v) ((struct volume *)(v)->v_mount->mnt_data)
+
+static bool
+namespace_inode(const struct volume *fs, uint64_t ino)
+{
+	if (ino < 128 || ino == fs->root)
+		return false;
+	for (unsigned i = 0; i < nitems(fs->private_ino); i++)
+		if (ino == fs->private_ino[i])
+			return false;
+	return true;
+}
 
 /* Each successful read returns a private GEOM buffer owned by the caller. */
 static int
@@ -161,34 +187,53 @@ superblock(struct volume *fs, bool rw)
 	if ((e = read_block(fs, 0, &s)))
 		return e;
 	e = EINVAL;
-	if (be32dec(s) != XROOT || (be16dec(s + 100) & 15) != 5 || s[126] != 0)
+	unsigned version = be16dec(s + 100);
+	fs->v4 = (version & 15) == 4;
+	if (be32dec(s) != XROOT || (!fs->v4 && (version & 15) != 5) || s[126] != 0)
 		goto out;
 	unsigned sec = be16dec(s + 102);
-	if (sec < 512 || sec > BS || !powerof2(sec) || !valid_crc(s, sec, 224))
+	if (sec < 512 || sec > BS || !powerof2(sec) ||
+	    (!fs->v4 && !valid_crc(s, sec, 224)))
 		goto out;
 	e = EOPNOTSUPP;
 	/* Require ftype, internal log, power-of-two directory blocks.
 	 * Allow sparse inodes, bigtime and large extent counters. */
-	uint32_t incompat = be32dec(s + 216);
+	uint32_t incompat = fs->v4 ? 0 : be32dec(s + 216);
+	/* Legacy DIR2 and log v2 only. Never feed an unchecksummed
+	 * filesystem to any V5 transaction or replay implementation. */
+	if (fs->v4 && ((version & 0x2400) != 0x2400 ||
+	    ((version & 0x8000) && (be32dec(s + 200) & ~0x28aU))))
+		goto out;
+	fs->ftype = !fs->v4 || ((version & 0x8000) && (be32dec(s + 200) & 512));
 	fs->bs = be32dec(s + 4);
 	if (!powerof2(fs->bs) || fs->bs < 1024 || fs->bs > 4096 ||
 	    sec > fs->bs || fs->bs % fs->cp->provider->sectorsize || s[192] > 6)
 		goto out;
 	fs->blocks = fs->cp->provider->mediasize / fs->bs;
 	fs->dirbs = fs->bs << s[192];
-	if (fs->dirbs > 65536 || !(incompat & 1) || (incompat & ~0x2fU) ||
-	    be32dec(s + 220) || be64dec(s + 16) || !be64dec(s + 48) ||
+	if (fs->dirbs > 65536 || (!fs->v4 && !(incompat & 1)) || (incompat & ~0x2fU) ||
+	    (!fs->v4 && be32dec(s + 220)) || be64dec(s + 16) || !be64dec(s + 48) ||
 	    (be16dec(s + 100) & 0x4000))
 		goto out;
 	e = EINVAL;
 	/* RW uses fixed-size sectors, v3 inodes, an internal log and
 	 * single-level free-space trees. Never gate reads on write features. */
-	if (rw &&
+	if (rw && fs->v4 && (!fs->v4write || fs->recovercore ||
+	    fs->recoverlayout || fs->recoverlinux || fs->dirbs != BS ||
+	    fs->bs != BS || sec != 512 || fs->cp->provider->sectorsize != 512 ||
+	    (be16dec(s + 104) != 256 && be16dec(s + 104) != 512) ||
+	    be16dec(s + 176) || be32dec(s + 196) > 1 ||
+	    be32dec(s + 96) < 1024 || !(version & 0x20) ||
+	    s[123] + s[124] > 32 || be64dec(s + 144) > be64dec(s + 8))) {
+		e = EOPNOTSUPP;
+		goto out;
+	}
+	if (rw && !fs->v4 &&
 	    (fs->dirbs != BS || fs->bs != BS || sec != 512 ||
 	     fs->cp->provider->sectorsize != 512 || be16dec(s + 104) != 512 ||
 	     be64dec(s + 56) != 128 || be16dec(s + 176) || be32dec(s + 208) ||
 	     (be32dec(s + 212) & ~4U) != 0xb || (incompat & ~4U) != 0x2b ||
-	     be32dec(s + 196) > 1 || !powerof2(be32dec(s + 84)) ||
+	     be32dec(s + 196) > 1 ||
 	     be32dec(s + 84) < 16384 || be32dec(s + 88) < 2 ||
 	     be64dec(s + 8) < 2ULL * be32dec(s + 84) ||
 	     be64dec(s + 144) > be64dec(s + 8))) {
@@ -197,8 +242,16 @@ superblock(struct volume *fs, bool rw)
 		       "ro\n");
 		goto out;
 	}
-	fs->reflink = (be32dec(s + 212) & 4) != 0;
+	fs->reflink = !fs->v4 && (be32dec(s + 212) & 4) != 0;
 	fs->root = be64dec(s + 56);
+	/* Realtime bitmap/summary, user/group/project quota inodes.
+	 * RW profiles reject realtime and active quotas, but an inactive
+	 * internal inode must not become a namespace victim either. */
+	fs->private_ino[0] = be64dec(s + 64);
+	fs->private_ino[1] = be64dec(s + 72);
+	fs->private_ino[2] = be64dec(s + 160);
+	fs->private_ino[3] = be64dec(s + 168);
+	fs->private_ino[4] = fs->v4 ? UINT64_MAX : be64dec(s + 232);
 	fs->agsize = be32dec(s + 84);
 	fs->agcount = be32dec(s + 88);
 	fs->isize = be16dec(s + 104);
@@ -206,8 +259,8 @@ superblock(struct volume *fs, bool rw)
 	fs->inoplog = s[123];
 	uint64_t blocks = be64dec(s + 8);
 	if (!fs->root || !fs->agcount || !blocks || blocks > fs->blocks ||
-	    fs->aglog < 1 || fs->aglog > 31 || fs->inoplog > 3 ||
-	    fs->isize < 512 || fs->isize != (fs->bs >> fs->inoplog) ||
+	    fs->aglog < 1 || fs->aglog > 31 || fs->inoplog > (fs->v4 ? 4 : 3) ||
+	    fs->isize < (fs->v4 ? 256 : 512) || fs->isize != (fs->bs >> fs->inoplog) ||
 	    fs->agsize <= (1U << (fs->aglog - 1)) ||
 	    fs->agsize > (1U << fs->aglog) ||
 	    (blocks - 1) / fs->agsize + 1 != fs->agcount)
@@ -226,17 +279,67 @@ out:
 	return e;
 }
 
-/* XFS encodes block numbers as AG number and AG-relative block.
- * Allocation groups need not be a power of two in length. */
+/*
+ * Three different XFS address spaces must stay distinct:
+ *   encoded_block = (AG number << sb_agblklog) | AG-relative block
+ *   physical_block = AG number * sb_agblocks + AG-relative block
+ *   disk sector = physical_block * (block size / 512)
+ * On a non-power-of-two AG geometry, encoded and physical blocks differ.
+ * BMAP pointers and extent startblocks use encoded blocks. Metadata
+ * block identities and journal buffer addresses use disk sectors.
+ */
 static int
 physical(struct volume *fs, uint64_t encoded, uint64_t *block)
 {
-	uint64_t ag = encoded >> fs->aglog;
-	uint32_t rel = encoded & ((1U << fs->aglog) - 1);
-	if (ag >= fs->agcount || rel >= fs->agsize)
+	uint64_t allocation_group = encoded >> fs->aglog;
+	uint32_t relative_block = encoded & ((1U << fs->aglog) - 1);
+	if (allocation_group >= fs->agcount || relative_block >= fs->agsize)
 		return EIO;
-	*block = ag * fs->agsize + rel;
+	*block = allocation_group * fs->agsize + relative_block;
 	return *block < fs->blocks ? 0 : EIO;
+}
+
+/* Inverse of physical() for an already checked physical block. */
+static uint64_t
+encoded_fsb(const struct volume *fs, uint64_t physical_block)
+{
+	return ((physical_block / fs->agsize) << fs->aglog) |
+	    (physical_block % fs->agsize);
+}
+
+/* Check the entire extent, including the end of a short final AG.
+ * A run may never cross an AG boundary or an encoded address gap. */
+static int
+extent_physical(struct volume *fs, const uint8_t *record, uint64_t *physical_block)
+{
+	uint64_t first_word = be64dec(record);
+	uint64_t second_word = be64dec(record + 8);
+	uint64_t encoded_block = ((first_word & 511) << 43) | (second_word >> 21);
+	unsigned block_count = second_word & 0x1fffff;
+	if (!block_count || physical(fs, encoded_block, physical_block) ||
+	    !*physical_block || block_count > fs->blocks - *physical_block ||
+	    block_count > fs->agsize - (*physical_block % fs->agsize))
+		return EIO;
+	return 0;
+}
+
+/* Write a startblock and length without changing the state or logical key.
+ * Callers have already reserved a validated physical range in one AG. */
+static void
+extent_store(struct volume *fs, uint8_t *record, uint64_t physical_block,
+    unsigned block_count)
+{
+	uint64_t encoded_block = encoded_fsb(fs, physical_block);
+	be64enc(record, (be64dec(record) & ~511ULL) | (encoded_block >> 43));
+	be64enc(record + 8, (encoded_block << 21) | block_count);
+}
+
+/* V5 inode log items address an aligned four-block cluster using linear
+ * disk sectors; the offset is relative to the AG, not the whole disk. */
+static uint64_t
+inode_log_sector(uint64_t inode_number, uint64_t physical_block)
+{
+	return (physical_block - (inode_number % 32) / 8) * 8;
 }
 
 static int linux_recover(struct volume *,const uint8_t *);
@@ -261,12 +364,15 @@ load_inode(struct volume *fs, uint64_t ino, struct node **out)
 		return e;
 	p = line->data + (ino & ((1U << fs->inoplog) - 1)) * fs->isize;
 	e = EIO;
-	if (be16dec(p) != 0x494e || p[4] != 3 || be64dec(p + 152) != ino ||
-	    memcmp(p + 160, fs->uuid, 16) || !valid_crc(p, fs->isize, 100))
+	unsigned core = fs->v4 ? 100 : CORE;
+	if (be16dec(p) != 0x494e || p[4] != (fs->v4 ? 2 : 3))
+		goto done;
+	if (!fs->v4 && (be64dec(p + 152) != ino ||
+	    memcmp(p + 160, fs->uuid, 16) || !valid_crc(p, fs->isize, 100)))
 		goto done;
 	unsigned mode = be16dec(p + 2) & S_IFMT;
 	uint64_t size = be64dec(p + 56);
-	unsigned end = p[82] ? CORE + 8U * p[82] : fs->isize;
+	unsigned end = p[82] ? core + 8U * p[82] : fs->isize;
 	if (end > fs->isize || size > INT64_MAX || !be32dec(p + 16))
 		goto done;
 	e = EOPNOTSUPP;
@@ -275,30 +381,31 @@ load_inode(struct volume *fs, uint64_t ino, struct node **out)
 		goto done;
 	/* Keep the on-disk extent count independent of the writable leaf
 	 * capacity. Readers descend a single path, even with NREXT64. */
-	bool large = be64dec(p + 120) & 16;
+	bool large = !fs->v4 && (be64dec(p + 120) & 16);
 	uint64_t count = large ? be64dec(p + 24) : be32dec(p + 76);
 	if (count >= (1ULL << (large ? 48 : 31)))
 		goto done;
 	if (mode == S_IFLNK && size >= MAXPATHLEN)
 		goto done;
 	if (p[5] == LOCAL) {
-		if (mode == S_IFREG || size > end - CORE || count)
+		if (mode == S_IFREG || size > end - core || count)
 			goto done;
 	} else if (p[5] == BTREE) {
-		if (end - CORE < 20 || !count)
+		if (end - core < 20 || !count)
 			goto done;
 	} else if (p[5] == EXTENTS) {
-		if (count > (end - CORE) / 16)
+		if (count > (end - core) / 16)
 			goto done;
 	} else
 		goto done;
 	struct node *n = malloc(sizeof(*n) + fs->isize, M_XRO, M_WAITOK);
 	n->pending = n->dirty_count = 0;
-	n->removed = n->home_dirty = false;
+	n->removed = n->home_dirty = n->orphan = false;
+	n->orphan_next = NULL;
 	n->ino = ino;
 	n->size = size;
 	n->count = count;
-	n->forklen = end - CORE;
+	n->forklen = end - core;
 	memcpy(n->data, p, fs->isize);
 	*out = n;
 	e = 0;
@@ -314,7 +421,7 @@ done:
 struct walk {
 	struct componentname *name;
 	struct uio *uio;
-	uint64_t found;
+	uint64_t found, found_db;
 	off_t index;
 	bool full;
 	uint8_t *batch;
@@ -379,9 +486,9 @@ emit(struct walk *w, uint64_t ino, const uint8_t *name, unsigned len,
 }
 
 static int
-short_dir(struct node *n, struct walk *w)
+short_dir(struct node *n, struct walk *w, bool ftype)
 {
-	const uint8_t *p = n->data + CORE, *end = p + n->size;
+	const uint8_t *p = n->data + (n->data[4] == 2 ? 100 : CORE), *end = p + n->size;
 	if (n->size < 2)
 		return EIO;
 	unsigned count = p[0], width = p[1] ? 8 : 4;
@@ -398,11 +505,11 @@ short_dir(struct node *n, struct walk *w)
 			return EIO;
 		unsigned len = p[0];
 		p += 3; /* skip length and virtual offset */
-		if (end - p < len + 1 + width)
+		if (end - p < len + ftype + width)
 			return EIO;
-		const uint8_t *id = p + len + 1;
+		const uint8_t *id = p + len + ftype;
 		e = emit(w, width == 8 ? be64dec(id) : be32dec(id), p, len,
-			 p[len]);
+			 ftype ? p[len] : 0);
 		p = id + width;
 	}
 	return e;
@@ -461,31 +568,35 @@ data_dir(struct volume *fs, struct node *n, struct walk *w, uint64_t lbn)
 	}
 	e = EIO;
 	atomic_add_64(&dir_reads, 1);
-	bool single = be32dec(p) == 0x58444233;
-	if ((single ? n->size != fs->dirbs : be32dec(p) != 0x58444433) ||
+	/* DIR2 has a 16-byte header. Its file type byte is optional. */
+	unsigned hdr = fs->v4 ? 16 : 64;
+	bool single = be32dec(p) == (fs->v4 ? 0x58443242 : 0x58444233);
+	if ((single ? n->size != fs->dirbs : be32dec(p) != (fs->v4 ? 0x58443244 : 0x58444433)))
+		goto out;
+	if (!fs->v4 && (
 	    !valid_crc(p, fs->dirbs, 4) ||
 	    be64dec(p + 8) != disk * (fs->bs / 512) ||
-	    memcmp(p + 24, fs->uuid, 16) || be64dec(p + 40) != n->ino)
+	    memcmp(p + 24, fs->uuid, 16) || be64dec(p + 40) != n->ino))
 		goto out;
 	/* XDB3: data entries followed by leaf records and an eight-byte tail.
 	 */
 	unsigned leaves = single ? be32dec(p + fs->dirbs - 8) : 0;
-	if (leaves > (fs->dirbs - 72) / 8)
+	if (leaves > (fs->dirbs - hdr - 8) / 8)
 		goto out;
 	unsigned end = single ? fs->dirbs - 8 - leaves * 8 : fs->dirbs;
-	for (unsigned pos = 64; pos < end;) {
+	for (unsigned pos = hdr; pos < end;) {
 		uint8_t *r = p + pos;
 		bool unused = be16dec(r) == 0xffff;
 		if (!unused && end - pos < 16)
 			goto out;
 		unsigned step =
-		    unused ? be16dec(r + 2) : roundup2(12U + r[8], 8);
+		    unused ? be16dec(r + 2) : roundup2(11U + fs->ftype + r[8], 8);
 		if (step < 8 || step % 8 || step > end - pos ||
 		    be16dec(r + step - 2) != pos)
 			goto out;
 		if (!unused) {
 			w->index = lbn * fs->dirbs + pos;
-			int err = emit(w, be64dec(r), r + 9, r[8], r[9 + r[8]]);
+			int err = emit(w, be64dec(r), r + 9, r[8], fs->ftype ? r[9 + r[8]] : 0);
 			if (err) {
 				e = err;
 				goto out;
@@ -529,7 +640,7 @@ iterate(struct vnode *vp, struct walk *w)
 	if (vp->v_type != VDIR)
 		return ENOTDIR;
 	struct node *n = NODE(vp);
-	return n->data[5] == LOCAL ? short_dir(n, w) : block_dir(VOL(vp), n, w);
+	return n->data[5] == LOCAL ? short_dir(n, w, VOL(vp)->ftype) : block_dir(VOL(vp), n, w);
 }
 
 static int
@@ -559,13 +670,25 @@ xreaddir(struct vop_readdir_args *ap)
 static bool
 large_dir(struct node *n)
 {
- return n->data[5]==BTREE && n->size && n->size<=(1ULL<<35) &&
- !(n->size%BS) && n->count>21 &&
- (n->count>BM_LIMIT || n->size>2015ULL*BS || be32dec(n->data+CORE)!=0x10001);
+	/* Linux can leave an empty attribute fork, reducing the actual
+	 * data-fork capacity. Such BMAP directories need the checked
+	 * indexed editor even when their mapping would fit a native fork. */
+	return n->data[5] == BTREE && n->size && n->size <= (1ULL << 35) &&
+	    !(n->size % BS) && n->forklen >= 20 &&
+	    n->count > n->forklen / 16 &&
+	    (n->forklen != 512 - CORE || n->count > BM_LIMIT ||
+	    n->size > 2015ULL * BS || be32dec(n->data + CORE) != 0x10001);
 }
 static bool
 writable_dir(struct node *n)
 {
+	/* A DIR2 fork can spill into a BMAP before the V5 threshold.
+	 * The create path validates each directory and leaf before editing. */
+	if (n->data[4] == 2)
+		return n->data[5] == LOCAL ||
+		    (n->size && !(n->size % BS) && n->count &&
+		    (n->data[5] == EXTENTS || (n->data[5] == BTREE &&
+		    be16dec(n->data + 100) && be16dec(n->data + 100) <= 9)));
 	return n->data[5] == LOCAL ||
 	       ((n->data[5] == EXTENTS ||
 		 (n->data[5] == BTREE && n->count > 21 &&
@@ -618,6 +741,8 @@ xlookup(struct vop_cachedlookup_args *ap)
 	return e;
 }
 
+enum name_type { XFT_REG = 1, XFT_DIR = 2, XFT_SYMLINK = 7 };
+
 #include "write.inc"
 #include "punch.inc"
 #include "create.inc"
@@ -636,7 +761,7 @@ xreadlink(struct vop_readlink_args *ap)
 	if (vp->v_type != VLNK)
 		return EINVAL;
 	if (n->data[5] == LOCAL)
-		return uiomove(n->data + CORE, n->size, ap->a_uio);
+		return uiomove(n->data + (fs->v4 ? 100 : CORE), n->size, ap->a_uio);
 	/* Validate the complete XSLM chain before exposing any bytes. */
 	uint8_t *target = malloc(n->size + 1, M_XRO, M_WAITOK);
 	unsigned pos = 0;
@@ -651,6 +776,18 @@ xreadlink(struct vop_readlink_args *ap)
 		}
 		if ((e = read_block(fs, block, &p)))
 			break;
+		if (fs->v4) {
+			unsigned bytes = MIN(n->size - pos, fs->bs);
+			if (memchr(p, 0, bytes))
+				e = EIO;
+			else
+				memcpy(target + pos, p, bytes);
+			g_free(p);
+			if (e)
+				break;
+			pos += bytes;
+			continue;
+		}
 		unsigned len = be32dec(p + 8);
 		if (be32dec(p) != 0x58534c4d || be32dec(p + 4) != pos || !len ||
 		    len > fs->bs - 56 || len > n->size - pos ||
@@ -679,7 +816,8 @@ xaccess(struct vop_access_args *ap)
 	uint8_t *p = NODE(ap->a_vp)->data;
 	if ((ap->a_accmode & VWRITE) &&
 	    ((!write_slot(ap->a_vp) &&
-	      !(ap->a_vp->v_type == VDIR && writable_dir(NODE(ap->a_vp)) &&
+	      !(ap->a_vp->v_type == VDIR &&
+	       (writable_dir(NODE(ap->a_vp)) || large_dir(NODE(ap->a_vp))) &&
 		!(ap->a_vp->v_mount->mnt_flag & MNT_RDONLY))) ||
 	     ap->a_cred->cr_uid != 0))
 		return EROFS;
@@ -703,7 +841,7 @@ static struct timespec
 xtime(const uint8_t *p, unsigned offset)
 {
 	struct timespec t;
-	if (be64dec(p + 120) & 8) {
+	if (p[4] == 3 && (be64dec(p + 120) & 8)) {
 		uint64_t ns = be64dec(p + offset);
 		t.tv_sec = (int64_t)(ns / 1000000000) + INT32_MIN;
 		t.tv_nsec = ns % 1000000000;
@@ -738,7 +876,8 @@ xgetattr(struct vop_getattr_args *ap)
 	a->va_atime = xtime(p, 32);
 	a->va_mtime = xtime(p, 40);
 	a->va_ctime = xtime(p, 48);
-	a->va_birthtime = xtime(p, 144);
+	if (p[4] == 3)
+		a->va_birthtime = xtime(p, 144);
 	if (n->pending)
 		a->va_mtime = a->va_ctime = n->pending_time;
 	return 0;
@@ -790,27 +929,104 @@ xroot(struct mount *mp, int flags, struct vnode **vpp)
 	return xget(mp, fs->root, flags, vpp);
 }
 
+/* Last use reference, not last close: VM references and another open
+ * descriptor must keep the unlinked inode alive. */
+static int
+xinactive(struct vop_inactive_args *ap)
+{
+	struct vnode *vp = ap->a_vp;
+	struct node *node = NODE(vp);
+	if (!node->orphan || vrefcnt(vp) != 0)
+		return 0;
+	struct volume *fs = VOL(vp);
+	int error = fs->v4 ? v4_orphan_retire(vp) : v5_orphan_retire(vp);
+	if (error) {
+		/* Preserve the dirty journal and the on-disk orphan for
+		 * Linux recovery. Do not silently release any inode slot. */
+		sx_xlock(&fs->inode_lock);
+		fs->failed = true;
+		sx_xunlock(&fs->inode_lock);
+		printf("xfs: orphan retirement failed for inode %ju: %d\n",
+		    (uintmax_t)node->ino, error);
+	} else
+		vrecycle(vp);
+	return error;
+}
+
 static int
 xreclaim(struct vop_reclaim_args *ap)
 {
 	struct vnode *vp = ap->a_vp;
-	if (!NODE(vp)->removed)
+	struct node *node = NODE(vp);
+	if (node->orphan) {
+		/* Forced reclaim or an unsuccessful inactive: never retain
+		 * pointers to a destroyed vnode, and never write a clean log. */
+		struct volume *fs = VOL(vp);
+		sx_xlock(&fs->inode_lock);
+		orphan_untrack(fs, node);
+		fs->failed = true;
+		sx_xunlock(&fs->inode_lock);
+	}
+	if (!node->removed)
 		vfs_hash_remove(vp);
 	free(vp->v_data, M_XRO);
 	vp->v_data = NULL;
 	return 0;
 }
 
+/*
+ * XFS allocates inodes dynamically. The primary superblock's icount and
+ * ifree give the exact number of allocated and unused inode slots.
+ * Include the potential additional slots in free blocks, capped by
+ * sb_imax_pct (zero means no configured limit), as an estimate.
+ *
+ * Read one committed superblock under the same lock as namespace and
+ * allocation transactions. This covers V4, V5, all AGs and log replay
+ * without scanning inode trees or maintaining a second set of counters.
+ */
 static int
 xstat(struct mount *mp, struct statfs *s)
 {
 	struct volume *fs = mp->mnt_data;
+	uint8_t *sb;
+	sx_slock(&fs->inode_lock);
+	int e = fs->failed ? EIO : read_block(fs, 0, &sb);
+	if (e) {
+		sx_sunlock(&fs->inode_lock);
+		return e;
+	}
+	unsigned sec = be16dec(sb + 102), percent = sb[127];
+	uint64_t count = be64dec(sb + 128), unused = be64dec(sb + 136);
+	uint64_t freeblocks = be64dec(sb + 144);
+	uint64_t maximum = fs->blocks << fs->inoplog;
+	if (be32dec(sb) != XROOT || be64dec(sb + 8) != fs->blocks ||
+	    memcmp(sb + 32, fs->log_uuid, 16) ||
+	    sec < 512 || sec > fs->bs || !powerof2(sec) ||
+	    (!fs->v4 && !valid_crc(sb, sec, 224)) ||
+	    unused > count || count > maximum || percent > 100 ||
+	    freeblocks > fs->blocks) {
+		e = EIO;
+		goto out;
+	}
+	/* Bound the sum before adding, including on very large volumes. */
+	uint64_t potential = MIN(maximum - count, freeblocks << fs->inoplog);
+	uint64_t total = count + potential;
+	if (percent) {
+		uint64_t limit = ((fs->blocks / 100) * percent +
+		    (fs->blocks % 100) * percent / 100) << fs->inoplog;
+		/* Do not underreport allocated slots on an existing volume. */
+		total = MIN(total, MAX(count, limit));
+	}
 	s->f_bsize = s->f_iosize = fs->bs;
 	s->f_blocks = fs->blocks;
-	s->f_bfree = s->f_bavail = fs->freeblocks;
-	s->f_files = s->f_ffree = 0;
+	s->f_bfree = s->f_bavail = freeblocks;
+	s->f_files = total;
+	s->f_ffree = total - (count - unused);
 	s->f_namemax = 255;
-	return 0;
+out:
+	g_free(sb);
+	sx_sunlock(&fs->inode_lock);
+	return e;
 }
 
 static void
@@ -828,7 +1044,7 @@ close_device(struct volume *fs)
 static int
 xmount(struct mount *mp)
 {
-	static const char *opts[] = {"from",	    "cachelarge",
+	static const char *opts[] = {"from", "v4write", "cachelarge",
 				     "recovercore", "recoverlayout", "recoverlinux",
 #ifdef XFS_FAULT_INJECTION
 				     "stopcommit",
@@ -867,6 +1083,7 @@ xmount(struct mount *mp)
 	fs = malloc(sizeof(*fs), M_XRO, M_WAITOK | M_ZERO);
 	fs->dev = dev;
 
+	fs->v4write = rw && !vfs_getopt(mp->mnt_optnew, "v4write", NULL, NULL);
 	fs->recoverlinux = rw && !vfs_getopt(mp->mnt_optnew, "recoverlinux", NULL, NULL);
 	fs->recoverlayout =
 	    rw && !vfs_getopt(mp->mnt_optnew, "recoverlayout", NULL, NULL);
@@ -886,6 +1103,9 @@ xmount(struct mount *mp)
 	if (e)
 		goto fail;
 	e = superblock(fs, rw);
+	/* Do not overwrite a journal needed for orphan recovery. */
+	if (!e && rw)
+		e = orphan_mount_check(fs);
 	if (!e && (e = log_check(fs)) != 0) {
 		atomic_add_64(&log_rejects, 1);
 		printf("xfs: refusing %s: dirty, unsupported or invalid "
@@ -911,10 +1131,16 @@ xmount(struct mount *mp)
 		mp->mnt_iosize_max =
 		    MIN(mp->mnt_iosize_max, dev->v_rdev->si_iosize_max);
 	mp->mnt_data = fs;
+	/* Release the provider if the initial statfs validation fails. */
+	if ((e = xstat(mp, &mp->mnt_stat))) {
+		mp->mnt_data = NULL;
+		close_device(fs);
+		goto fail;
+	}
 	mp->mnt_flag |= MNT_ACLS | MNT_NOSUID | MNT_NOEXEC;
 	vfs_getnewfsid(mp);
 	vfs_mountedfrom(mp, path);
-	return xstat(mp, &mp->mnt_stat);
+	return 0;
 fail:
 	vrele(dev);
 	sx_destroy(&fs->inode_lock);
@@ -943,7 +1169,7 @@ xunmount(struct mount *mp, int flags)
 	}
 	if (e)
 		return e;
-	if (fs->logged && !fs->failed) {
+	if (fs->logged && !fs->failed && !fs->orphans) {
 		e = xw_record(fs, NULL, 0);
 		if (e) {
 			fs->failed = true;
@@ -970,6 +1196,8 @@ static struct vop_vector xops = {.vop_default = &default_vnodeops,
 				 .vop_lookup = vfs_cache_lookup,
 				 .vop_cachedlookup = xlookup,
 				 .vop_create = xw_create,
+				 .vop_symlink = xw_symlink,
+				 .vop_link = xw_link,
 				 .vop_rename = xrename,
 				 .vop_remove = xw_remove,
 				 .vop_mkdir = xw_mkdir,
@@ -986,6 +1214,7 @@ static struct vop_vector xops = {.vop_default = &default_vnodeops,
 				 .vop_read = xread,
 				 .vop_readlink = xreadlink,
 				 .vop_readdir = xreaddir,
+				 .vop_inactive = xinactive,
 				 .vop_reclaim = xreclaim};
 VFS_VOP_VECTOR_REGISTER(xops);
 static struct vfsops xfsops = {.vfs_mount = xmount,

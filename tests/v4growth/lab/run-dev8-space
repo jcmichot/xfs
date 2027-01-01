@@ -1,0 +1,16 @@
+#!/bin/bash
+set -eu
+v=$1
+sys=$D/vm$v
+build=$(cat "$v-normal.out")
+fault=$(cat "$v-fault.out")
+W=$(cat dev8-dir)
+. "$here/guests.sh"
+cd "$W/lab"
+bsd_guest native "$v-normal" "$build" DONE_SPACE "dec-$v" "bin-$v"
+offline "dec-$v" "bin-$v"
+linux_guest linux-check "$v-linux-readback" ',readonly=on' READBACK_OK 2 "dec-$v" "bin-$v"
+bsd_guest fault "$v-space-fault" "$fault" DONE_FAULT "dec-fault-$v" "bin-fault-$v"
+linux_guest replay "$v-space-replay" '' REPLAY_OK 2 "dec-fault-$v" "bin-fault-$v"
+offline "dec-fault-$v" "bin-fault-$v"
+echo PASS

@@ -1,0 +1,29 @@
+#!/bin/bash
+set -eu
+. ./env
+W=$(cat dev12-dir)
+. "$here/guests.sh"
+image=$1; ag=$2; shift_count=$3; seed_files=$4; added=$5; seed_length=$6; new_length=$7; prefixes=${8:-"a14 a15"}
+cd "$W"
+log="$image-read-linux"
+mkdir "$log"
+sed "/^add('init', init.encode())/i add('deep', Path('deep-read').read_bytes())" "$root/tools/recovery_init.py" >"$log/recovery_init.py"
+{
+    sed '/^mount -t xfs/,$d' "$root/tools/recovery_init.sh"
+    echo 'touch /XFS_DISPOSABLE_GUEST'
+    echo 'mount -t xfs -o ro,nouuid,norecovery,nodev,nosuid /dev/vda /mnt'
+    echo "/deep enumerate seed $ag $shift_count $seed_files $seed_length"
+    echo "/deep sample seed $ag $shift_count $seed_files $seed_length"
+    for prefix in $prefixes; do
+      echo "/deep enumerate $prefix $ag $shift_count $added $new_length"
+      echo "/deep read $prefix $ag $shift_count $added $new_length"
+    done
+    echo 'umount /mnt'
+    echo 'echo READ_DONE'
+    printf 'trap - EXIT\npoweroff -f\n'
+} > "$log/recovery_init.sh"
+python3 "$log/recovery_init.py" "$LINUX_MODULES" "$BUSYBOX" "$log/init.cpio"
+boot=(-kernel "$LINUX_KERNEL" -initrd "$log/init.cpio" -append 'console=ttyS0 panic=1')
+guest "$log" ',readonly=on' "$image"
+grep '^READ_DONE' "$log.txt"
+echo PASS

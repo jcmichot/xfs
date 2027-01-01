@@ -9,7 +9,7 @@ static int bm_successor(struct volume *fs, struct changes *c, uint8_t *ip,
 			unsigned level, uint64_t *child, unsigned *pivot)
 {
 	unsigned height = be16dec(ip + CORE);
-	uint64_t disk = 0, key = 0;
+	uint64_t child_pointer = 0, key = 0;
 	for (unsigned l = level + 1; l <= height; l++) {
 		bool root = l == height;
 		uint8_t *p = root ? ip + CORE : c->path[l].page;
@@ -18,17 +18,18 @@ static int bm_successor(struct volume *fs, struct changes *c, uint8_t *ip,
 			continue;
 		unsigned cap = root ? (root_space(ip) - 4) / 16 : BM_LIMIT;
 		uint8_t *keys = p + (root ? 4 : 72);
-		disk = be64dec(keys + 8 * (cap + index));
+		child_pointer = be64dec(keys + 8 * (cap + index));
 		key = be64dec(keys + 8 * index);
 		*pivot = l;
 		break;
 	}
-	if (!disk)
+	if (!child_pointer)
 		return EIO;
 	for (unsigned l = *pivot - 1; l > level; l--) {
 		struct bm_frame *f = &c->path[10 + l], *old = &c->path[l];
-		if (f->page || disk >= fs->blocks ||
-		    be64dec(old->page + 16) != disk ||
+		uint64_t disk;
+		if (f->page || physical(fs, child_pointer, &disk) || !disk ||
+		    be64dec(old->page + 16) != child_pointer ||
 		    owner_check(fs, disk, 1, be64dec(ip + 152), BM_OWNER))
 			return EIO;
 		int e = read_block(fs, disk, &f->page);
@@ -38,14 +39,14 @@ static int bm_successor(struct volume *fs, struct changes *c, uint8_t *ip,
 		f->disk = disk;
 		if (be32dec(p) != 0x424d4133 || be16dec(p + 4) != l ||
 		    !be16dec(p + 6) || be16dec(p + 6) > BM_LIMIT ||
-		    be64dec(p + 8) != old->disk ||
+		    be64dec(p + 8) != encoded_fsb(fs, old->disk) ||
 		    be64dec(p + 24) != disk * 8 ||
 		    memcmp(p + 40, old->page + 40, 24) ||
 		    !valid_crc(p, BS, 64) || be64dec(BK(p, 0)) != key)
 			return EIO;
-		disk = be64dec(BP(p, 0));
+		child_pointer = be64dec(BP(p, 0));
 	}
-	*child = disk;
+	*child = child_pointer;
 	return 0;
 }
 
@@ -65,33 +66,33 @@ static int bm_spread(struct volume *fs, struct changes *c, uint8_t *ip,
 	uint8_t *p = level ? c->path[level].page : c->bm;
 	uint64_t disk = level ? c->path[level].disk : c->bm_disk;
 	unsigned n = be16dec(p + 6) + insert;
-	if (!nr || nr > cap || slot >= nr || be64dec(ptrs + 8 * slot) != disk ||
+	if (!nr || nr > cap || slot >= nr || be64dec(ptrs + 8 * slot) != encoded_fsb(fs, disk) ||
 	    side->page)
 		return EIO;
 	for (unsigned dir = 0; dir < 2; dir++) {
 		bool forward = dir != 0;
 		bool across = !forward && !slot;
-		uint64_t sibling;
+		uint64_t sibling_pointer, sibling;
 		unsigned pivot = 0;
 		if (forward && slot + 1 >= nr) {
 			if (root || be64dec(parent->page + 16) == UINT64_MAX)
 				continue;
 			int e =
-			    bm_successor(fs, c, ip, level, &sibling, &pivot);
+			    bm_successor(fs, c, ip, level, &sibling_pointer, &pivot);
 			if (e)
 				return e;
 		} else if (across) {
 			if (root || be64dec(parent->page + 8) == UINT64_MAX)
 				continue;
 			int e = previous_child(fs, parent, level,
-					       be64dec(ip + 152), &sibling);
+					       be64dec(ip + 152), &sibling_pointer);
 			if (e)
 				return e;
 		} else
-			sibling =
+			sibling_pointer =
 			    be64dec(ptrs + 8 * (forward ? slot + 1 : slot - 1));
-		if (!sibling || sibling >= fs->blocks ||
-		    be64dec(p + (forward ? 16 : 8)) != sibling ||
+		if (physical(fs, sibling_pointer, &sibling) || !sibling ||
+		    be64dec(p + (forward ? 16 : 8)) != sibling_pointer ||
 		    owner_check(fs, sibling, 1, be64dec(ip + 152), BM_OWNER))
 			return EIO;
 		uint8_t *q;
@@ -101,7 +102,7 @@ static int bm_spread(struct volume *fs, struct changes *c, uint8_t *ip,
 		unsigned m = be16dec(q + 6);
 		if (!m || m > BM_LIMIT || be32dec(q) != 0x424d4133 ||
 		    be16dec(q + 4) != level ||
-		    be64dec(q + (forward ? 8 : 16)) != disk ||
+		    be64dec(q + (forward ? 8 : 16)) != encoded_fsb(fs, disk) ||
 		    be64dec(q + 24) != sibling * 8 ||
 		    memcmp(q + 40, p + 40, 24) || !valid_crc(q, BS, 64)) {
 			g_free(q);

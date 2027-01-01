@@ -54,7 +54,7 @@ da_rescan(uint8_t *p)
 }
 
 static int
-da_place(uint8_t *p, struct componentname *cn, uint64_t ino, bool directory,
+da_place(uint8_t *p, struct componentname *cn, uint64_t ino, unsigned type,
 	 unsigned *where)
 {
 	unsigned pos = be16dec(p + 48), len = be16dec(p + 50),
@@ -70,7 +70,7 @@ da_place(uint8_t *p, struct componentname *cn, uint64_t ino, bool directory,
 	be64enc(r, ino);
 	r[8] = cn->cn_namelen;
 	memcpy(r + 9, cn->cn_nameptr, r[8]);
-	r[9 + r[8]] = directory ? 2 : 1;
+	r[9 + r[8]] = type;
 	be16enc(r + step - 2, pos);
 	if (len > step)
 		da_unused(p, pos + step, len - step);
@@ -78,12 +78,61 @@ da_place(uint8_t *p, struct componentname *cn, uint64_t ino, bool directory,
 	return da_rescan(p);
 }
 
+/* Select an ordinary name, never dot/dotdot, nor a rename destination
+ * whose physical address must remain stable in the staged operation.
+ * The caller has validated the complete record/tag chain. */
+static bool
+da_movable(const uint8_t *r, const struct componentname *avoid)
+{
+	unsigned len = r[8];
+	if (!len || (r[9] == '.' &&
+	    (len == 1 || (len == 2 && r[10] == '.'))))
+		return false;
+	if (avoid && len == avoid->cn_namelen &&
+	    !memcmp(r + 9, avoid->cn_nameptr, len))
+		return false;
+	unsigned type = r[9 + len];
+	return type == XFT_REG || type == XFT_SYMLINK || type == XFT_DIR;
+}
+
+/*
+ * A LeafN cannot be removed independently of its parent and siblings.
+ * Preserve its last hash as a stale separator when the final live name
+ * is removed. Reuse stale slots before a later insertion, without
+ * growing the leaf or inventing a missing hash.
+ */
+static int
+da_compact_stale(uint8_t *leaf, unsigned *live)
+{
+	unsigned count = be16dec(leaf + 56), stale = be16dec(leaf + 58);
+	if (!count || count > 504 || stale > count)
+		return EIO;
+	unsigned output = 0;
+	for (unsigned slot = 0; slot < count; slot++) {
+		const uint8_t *record = leaf + 64 + 8 * slot;
+		if (slot && be32dec(record) < be32dec(record - 8))
+			return EIO;
+		if (!be32dec(record + 4))
+			continue;
+		if (output != slot)
+			memmove(leaf + 64 + 8 * output, record, 8);
+		output++;
+	}
+	if (output != count - stale)
+		return EIO;
+	memset(leaf + 64 + 8 * output, 0, 8 * (count - output));
+	be16enc(leaf + 56, output);
+	be16enc(leaf + 58, 0);
+	*live = output;
+	return 0;
+}
+
 /* Resolve hash collisions against the full entry and its inode. All
  * edits are on private copies until the caller logs one transaction. */
 static int
 da_modify(struct volume *fs, struct node *n, struct block_image *b,
 	  struct leaf_image *l, struct componentname *from,
-	  struct componentname *to, uint64_t ino, bool directory)
+	  struct componentname *to, uint64_t ino, unsigned type)
 {
 	uint8_t *root = l->page, *space, *child = NULL;
 	unsigned pages = n->size / BS, children = be16dec(root + 56);
@@ -107,14 +156,14 @@ da_modify(struct volume *fs, struct node *n, struct block_image *b,
 		if ((e = da_page(fs, n, l, be32dec(key + 4), 0, &child)))
 			return e;
 		nr = be16dec(child + 56);
-		if (!nr || nr > 504 || be16dec(child + 58) ||
+		if (!nr || nr > 504 || be16dec(child + 58) > nr ||
 		    be32dec(child + 56 + 8 * nr) != be32dec(key))
 			return EOPNOTSUPP;
 		for (j = 0; j < nr; j++) {
 			uint8_t *rec = child + 64 + 8 * j;
-			if (be32dec(rec) != hash)
-				continue;
 			unsigned addr = be32dec(rec + 4);
+			if (be32dec(rec) != hash || !addr)
+				continue;
 			db = addr / (BS / 8);
 			pos = addr % (BS / 8) * 8;
 			if (db >= pages || pos < 64 || pos + 16 > BS ||
@@ -129,7 +178,7 @@ da_modify(struct volume *fs, struct node *n, struct block_image *b,
 			if (be64dec(r) == ino && r[8] == from->cn_namelen &&
 			    pos + 12 + r[8] <= BS &&
 			    !memcmp(r + 9, from->cn_nameptr, r[8]) &&
-			    r[9 + r[8]] == (directory ? 2 : 1))
+			    r[9 + r[8]] == (type))
 				goto found;
 			g_free(b->page);
 			b->page = NULL;
@@ -140,9 +189,7 @@ da_modify(struct volume *fs, struct node *n, struct block_image *b,
 			break;
 	}
 	return ENOENT;
-found:
-	if (nr == 1)
-		return EOPNOTSUPP;
+found:;
 	unsigned step = roundup2(12 + from->cn_namelen, 8);
 	if (be16dec(b->page + pos + step - 2) != pos)
 		return EIO;
@@ -150,11 +197,18 @@ found:
 	if ((e = da_rescan(b->page)))
 		return e;
 	be16enc(space + 64 + 2 * db, be16dec(b->page + 50));
-	nr--;
-	memmove(child + 64 + 8 * j, child + 72 + 8 * j, 8 * (nr - j));
-	memset(child + 64 + 8 * nr, 0, 8);
-	be16enc(child + 56, nr);
-	be32enc(root + 64 + 8 * slot, be32dec(child + 56 + 8 * nr));
+	if (nr == 1) {
+		/* Keep the separator until the leaf can be reclaimed with
+		 * its parent. A subsequent insert may reuse this slot. */
+		be32enc(child + 68, 0);
+		be16enc(child + 58, 1);
+	} else {
+		nr--;
+		memmove(child + 64 + 8 * j, child + 72 + 8 * j, 8 * (nr - j));
+		memset(child + 64 + 8 * nr, 0, 8);
+		be16enc(child + 56, nr);
+		be32enc(root + 64 + 8 * slot, be32dec(child + 56 + 8 * nr));
+	}
 	l->node = true;
 	if (!to)
 		return 0;
@@ -180,7 +234,7 @@ found:
 		if (!da_valid_data(fs, n, z->disk, data))
 			return EIO;
 	}
-	if ((e = da_place(data, to, ino, directory, &pos)))
+	if ((e = da_place(data, to, ino, type, &pos)))
 		return e;
 	be16enc(space + 64 + 2 * db, be16dec(data + 50));
 	hash = name_hash(to);
@@ -192,11 +246,15 @@ found:
 				 &child)))
 			return e;
 		nr = be16dec(child + 56);
-		if (!nr || nr >= 504 || be16dec(child + 58) ||
+		if (!nr || nr > 504 || be16dec(child + 58) > nr ||
 		    be32dec(child + 56 + 8 * nr) !=
 			be32dec(root + 64 + 8 * dst))
 			return EOPNOTSUPP;
 	}
+	if ((e = da_compact_stale(child, &nr)))
+		return e;
+	if (nr >= 504)
+		return ENOSPC;
 	j = nr;
 	while (j && be32dec(child + 56 + 8 * j) > hash) {
 		memcpy(child + 64 + 8 * j, child + 56 + 8 * j, 8);

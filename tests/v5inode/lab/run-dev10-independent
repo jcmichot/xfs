@@ -1,0 +1,21 @@
+#!/bin/bash
+set -eu
+version=$1
+case "$version" in 14.5) name=dec; ag=22;; 15.2) name=bin; ag=28;; *) exit 2;; esac
+sys=$D/vm$version
+W=$(cat dev10-dir)
+. "$here/guests.sh"
+here=$root/tests/v5inode
+cd "$W/independent"
+for phase in claim release recycle; do
+   bsd_guest "$phase" "$version-$phase" "$W/independent/build-$version" "DONE_$phase" "$name"
+   offline "$name"
+   mv "$name.repair" "$name.$phase-repair"
+   xfs_db -r -f -c "agi $ag" -c 'p count freecount root level free_root free_level' \
+        -c 'addr root' -c p -c "agi $ag" -c 'addr free_root' -c p "$name" > "$name.$phase-trees"
+   case "$phase" in claim|recycle) grep -q '^freecount = 0$' "$name.$phase-trees";;
+      release) grep -q '^freecount = 1$' "$name.$phase-trees";; esac
+   rm -rf "$version-$phase.iso" "$version-$phase.iso-root"
+done
+test "$(grep '^RELEASE_INODE=' "$version-release.txt" | cut -d= -f2)" = "$(grep '^INODE=' "$version-recycle.txt" | cut -d= -f2)"
+echo PASS

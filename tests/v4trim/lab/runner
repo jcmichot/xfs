@@ -1,0 +1,119 @@
+#!/bin/bash
+# Laboratory runner: never use a real block device. `env` supplies the
+# prepared sysroots, compiler, QEMU, matching Debian kernel and xfsprogs.
+set -eu
+. ./env
+W=$(cat dev13-dir)
+root=$W/alpha
+. "$root/tests/freespace/guests.sh"
+# The workload needs one vnode and a bounded metadata cache. Reduce the
+# guest RAM reservation on constrained hosts, without changing the module.
+guest() {
+    local log=$1 mode=$2 file
+    shift 2
+    local drives=()
+    for file in "$@"; do
+        [[ $file =~ ^[a-z0-9.-]+$ && -f $file && ! -L $file ]] || exit 10
+        drives+=(-drive "file=$file,if=virtio,format=raw$mode")
+    done
+    timeout 1200 qemu-system-x86_64 -accel tcg,tb-size=16 -vga none -display none \
+        -serial stdio -m "${XFS_GUEST_MEMORY:-256}" -cpu max -nic none -no-reboot \
+        "${boot[@]}" "${drives[@]}" >"$log.raw" 2>&1
+    tr -d '\r' <"$log.raw" >"$log.txt"
+}
+. "$root/tests/v4trim/lab/graft-guest"
+cd "$W"
+operation=$1; image=$2; group=$3; shift_count=$4; shift 4
+[[ $image =~ ^[a-z0-9.-]+$ && ! -L $image ]]
+linux_trim() {
+    local log=$1 mode=$2 marker=$3 guest_command=$4 mount_options=$5
+    mkdir "$log"
+    sed "/^add('init', init.encode())/i add('trim', Path('trim-linux').read_bytes())" "$root/tools/recovery_init.py" > "$log/recovery_init.py"
+    {
+        sed '/^mount -t xfs/,$d' "$root/tools/recovery_init.sh"
+        echo 'touch /XFS_DISPOSABLE_GUEST'
+        echo "mount -t xfs -o $mount_options,nodev,nosuid /dev/vda /mnt"
+        echo "$guest_command"
+        echo 'umount /mnt'
+        echo 'echo LINUX_DONE'
+        printf '\ntrap - EXIT\npoweroff -f\n'
+    } > "$log/recovery_init.sh"
+    python3 "$log/recovery_init.py" "$LINUX_MODULES" "$BUSYBOX" "$log/init.cpio"
+    boot=(-kernel "$LINUX_KERNEL" -initrd "$log/init.cpio" -append 'console=ttyS0 panic=1')
+    guest "$log" "$mode" "$image"
+    grep "^$marker" "$log.txt"
+    grep '^LINUX_DONE' "$log.txt"
+    rm -rf "$log"
+}
+geometry() {
+    local log=$1
+    xfs_db -r -f -c 'sb 0' -c 'p dblocks agblocks agcount fdblocks' -c "path /d$group/fragment" \
+      -c 'p core.size core.nblocks core.nextents core.format' -c 'p u.bmbt.level u.bmbt.numrecs' \
+      "$image" > "$log.geometry" 2>&1
+    xfs_db -r -f -c "path /d$group/fragment" -c bmap "$image" > "$log.map"
+}
+offline() {
+    local log=$1
+    xfs_repair -n -m 2800 -f "$image" > "$log.repair" 2>&1
+    echo "DEBIAN_REPAIR_PASS $log"
+}
+case $operation in
+    seed)
+        capacity=$1; nominal=$2; inode_size=$3; ftype=$4; records=$5
+        test ! -e "$image"
+        truncate -s "$capacity" "$image"
+        mkfs.xfs -K -m crc=0 -i "size=$inode_size,projid32bit=0" -n "ftype=$ftype" -l size=64m -d "agsize=${nominal}b" "$image" > "$image.mkfs" 2>&1
+        linux_trim "$image-seed" '' TRIM_SEED_PASS "/trim seed $group $shift_count $records" rw,nouuid
+        offline "$image-seed"
+        geometry "$image-seed"
+        ;;
+    stage|stage-sample|finish|fault)
+        v=$1; log=$2; shift 2
+        sys=$D/vm$v; build=$W/trim-$v
+        case $operation in
+          stage|stage-sample) command="/exercise $operation $group $shift_count $1 $2"; read_command="/exercise verify $group $shift_count $2"; mount_options=rw,v4write;;
+          finish) command="/exercise finish $group $shift_count $1"; read_command="/exercise empty $group $shift_count"; mount_options=rw,v4write;;
+          fault) command="/exercise fault $group $shift_count $1"; read_command=":"; mount_options=rw,v4write,stopcommit; build=$W/trim-$v-fault;;
+        esac
+        here=$W
+        cat > "$log.sh" <<GUEST
+#!/bin/sh
+set -eu
+test -f /XFS_DISPOSABLE_GUEST
+export PATH=/bin:/sbin:/rescue
+kldload /xfs.ko
+mount -t xfs -o $mount_options /dev/vtbd0 /mnt
+$command
+GUEST
+        if [[ $operation = fault ]]; then
+            printf '%s\n' 'echo DONE_TRIM_FAULT' >> "$log.sh"
+            bsd_guest "$log" "$log" "$build" DONE_TRIM_FAULT "$image"
+        else
+            cat >> "$log.sh" <<GUEST
+umount /mnt
+mount -t xfs -o ro /dev/vtbd0 /mnt
+$read_command
+umount /mnt
+echo DONE_TRIM
+GUEST
+            bsd_guest "$log" "$log" "$build" DONE_TRIM "$image"
+            offline "$log"
+            geometry "$log"
+        fi
+        rm -rf "$log.iso" "$log.iso-root"
+        ;;
+    read|empty|replay)
+        log=$1; shift
+        if [[ $operation = empty ]]; then
+            linux_trim "$log" ',readonly=on' TRIM_PASS "/trim empty $group $shift_count" ro,nouuid,norecovery
+        elif [[ $operation = replay ]]; then
+            linux_trim "$log" '' TRIM_PASS "/trim verify $group $shift_count $1" rw,nouuid
+            offline "$log"
+            geometry "$log"
+        else
+            linux_trim "$log" ',readonly=on' TRIM_PASS "/trim verify $group $shift_count $1" ro,nouuid,norecovery
+        fi
+        ;;
+    *) exit 2;;
+esac
+echo PASS

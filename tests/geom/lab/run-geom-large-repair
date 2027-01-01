@@ -1,0 +1,35 @@
+#!/bin/bash
+set -eu
+v=$1
+sys=$D/vm$v
+G=$(cat geom7-dir)
+root=$PWD/alpha
+base=$(echo "$T"/freespace.????????)
+leaf="$G/$v/large-repair"
+iso="$G/$v/large-repair-iso-root"
+mkdir -p "$iso"
+cp -a "$base/$v-normal.iso-root/." "$iso/"
+case "$v" in
+    14.5) binary=repair-port/xfs_repair;;
+    15.2) binary=repair-port/build15/xfs_repair;;
+esac
+cp "$binary" "$iso/xfs_repair"
+cp "$root/tests/geom/guest-large-repair.sh" "$iso/test"
+genisoimage -quiet -R -b boot/cdboot -no-emul-boot -o "$G/$v/large-repair.iso" "$iso"
+names=(v4-20TB v4-20TiB v5-20TB v5-20TiB)
+args=()
+for name in "${names[@]}"; do
+    f="$leaf/$name"
+    test -f "$f" && test ! -L "$f"
+    grep -q '^AG ' "$f.injection"
+    args+=(-drive "file=$f,if=virtio,format=raw")
+done
+timeout 1200 qemu-system-x86_64 -accel tcg -vga none -display none -serial stdio -m 4096 -cpu max -nic none -no-reboot \
+    -boot d -cdrom "$G/$v/large-repair.iso" "${args[@]}" > "$G/$v/large-repair.raw" 2>&1
+tr -d '\r' < "$G/$v/large-repair.raw" > "$G/$v/large-repair.txt"
+grep -E '^(BEGIN_LARGE_REPAIR|LARGE_DIRTY_RC|GEOM_LARGE_REPAIRED|GEOM_LARGE_VERIFY_OK|GEOM_LARGE_REPAIR_PASS)' "$G/$v/large-repair.txt"
+grep -q '^GEOM_LARGE_REPAIR_PASS' "$G/$v/large-repair.txt"
+for name in "${names[@]}"; do
+    xfs_repair -n -m 3500 -f "$leaf/$name" > "$leaf/$name.after-repair" 2>&1
+    echo "DEBIAN_REPAIR_OK $v $name"
+done

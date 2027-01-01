@@ -1,0 +1,19 @@
+#!/bin/bash
+set -eu
+v=$1
+sys=$D/vm$v
+d=$(echo $T/freespace.????????)
+iso=$T/repair-bigv5-$v-iso
+mkdir -p "$iso"
+cp -a "$d/$v-normal.iso-root/." "$iso"
+cp "${REPAIR_BINARY:-xfs_repair}" "$iso/xfs_repair"
+cp restore changed "$iso/"
+mkdir "$iso/fixtures"
+cp fixtures/v5-20*.stream "$iso/fixtures/"
+cp guest-large-v5.sh "$iso/test"
+cp "$sys/bin/rm" "$iso/bin/"
+genisoimage -quiet -R -b boot/cdboot -no-emul-boot -o "$T/repair-bigv5-$v.iso" "$iso"
+timeout 1200 qemu-system-x86_64 -accel tcg -vga none -display none -serial stdio -m 4096 -cpu max -nic none -no-reboot -boot d -cdrom "$T/repair-bigv5-$v.iso" > "$T/repair-bigv5-$v.raw" 2>&1
+tr -d '\r' <"$T/repair-bigv5-$v.raw" >"$T/repair-bigv5-$v.txt"
+grep -E 'REPAIR_RC|REPAIR_NATIVE_PASS' "$T/repair-bigv5-$v.txt"
+grep -q '^REPAIR_NATIVE_PASS' "$T/repair-bigv5-$v.txt"

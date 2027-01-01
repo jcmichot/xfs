@@ -1,0 +1,50 @@
+#!/bin/bash
+set -eu
+W=$(cat dev8-dir)
+base=$(echo "$T"/freespace.????????)
+cd "$W/prealloc"
+log=linux-seed
+mkdir "$log"
+sed "/^add('init', init.encode())/i add('prealloc-seed', Path('prealloc-seed').read_bytes())" "$root/tools/recovery_init.py" > "$log/recovery_init.py"
+{
+    sed '/^mount -t xfs/,$d' "$root/tools/recovery_init.sh"
+    echo 'touch /XFS_DISPOSABLE_GUEST'
+    cat "$root/tests/v4growth/guest-prealloc-seed.sh"
+    printf '\ntrap - EXIT\npoweroff -f\n'
+} > "$log/recovery_init.sh"
+python3 "$log/recovery_init.py" "$LINUX_MODULES" "$BUSYBOX" "$log/init.cpio"
+timeout 1200 qemu-system-x86_64 -accel tcg -vga none -display none -serial stdio -m 512 -cpu max -nic none -no-reboot \
+    -kernel "$LINUX_KERNEL" -initrd "$log/init.cpio" -append 'console=ttyS0 panic=1' \
+    -drive "file=dec,if=virtio,format=raw" -drive "file=bin,if=virtio,format=raw" > "$log.raw" 2>&1
+tr -d '\r' < "$log.raw" > "$log.txt"
+test "$(grep -c '^LINUX_PREALLOC_READY' "$log.txt")" -eq 2
+for spec in dec:18 bin:31; do
+    name=${spec%:*}; last_ag=${spec#*:}
+    xfs_repair -n -m 3200 -f "$name" > "$name.before-repair" 2>&1
+    xfs_db -r -f -c "path /d$last_ag/prealloc-keep" -c 'p core.size core.nextents' -c bmap "$name" > "$name.before-bmap"
+done
+run_guest() (
+    v=$1
+    build=$(cat "$root/../$v-normal.out")
+    for name in dec bin; do cp --sparse=always "$name" "$name-$v"; done
+    iso="$v-prealloc.iso-root"
+    mkdir -p "$iso"
+    cp -a "$base/$v-normal.iso-root/." "$iso/"
+    cp "$build/xfs.ko" "$iso/xfs.ko"
+    cp "prealloc-test-$v" "$iso/prealloc-test"
+    cp "$root/tests/v4growth/guest-prealloc.sh" "$iso/test"
+    genisoimage -quiet -R -b boot/cdboot -no-emul-boot -o "$v-prealloc.iso" "$iso"
+    timeout 1200 qemu-system-x86_64 -accel tcg -vga none -display none -serial stdio -m 512 -cpu max -nic none -no-reboot \
+        -boot d -cdrom "$v-prealloc.iso" \
+        -drive "file=dec-$v,if=virtio,format=raw" -drive "file=bin-$v,if=virtio,format=raw" > "$v-prealloc.raw" 2>&1
+    tr -d '\r' < "$v-prealloc.raw" > "$v-prealloc.txt"
+    grep -q '^PREALLOC_BOTH_PASS' "$v-prealloc.txt"
+    for spec in dec:18 bin:31; do
+        name=${spec%:*}; last_ag=${spec#*:}
+        xfs_repair -n -m 3200 -f "$name-$v" > "$name-$v.repair" 2>&1
+        xfs_db -r -f -c "path /d$last_ag/prealloc-keep" -c 'p core.size core.nextents' -c bmap "$name-$v" > "$name-$v.after-bmap"
+    done
+    echo PREALLOC_DEBIAN_PASS
+)
+for v in 14.5 15.2; do run_guest "$v" > "$W/$v.prealloc.status" 2>&1 & done
+wait

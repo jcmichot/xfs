@@ -1,0 +1,71 @@
+#!/bin/bash
+set -eu
+. ./env
+W=$(cat dev11-dir)
+. "$here/guests.sh"
+operation=$1; log=$2; shift 2
+[[ $log =~ ^[a-z0-9.-]+$ ]]
+cd "$W"
+mkdir "$log"
+sed "/^add('init', init.encode())/i add('seed', Path('seed').read_bytes())\nadd('exercise', Path('exercise').read_bytes())" "$root/tools/recovery_init.py" > "$log/recovery_init.py"
+{
+    sed '/^mount -t xfs/,$d' "$root/tools/recovery_init.sh"
+    echo 'touch /XFS_DISPOSABLE_GUEST'
+    case "$operation" in
+      fill|punch)
+        for arg in "$@"; do [[ $arg =~ ^[0-9]+$ ]]; done
+        printf 'mount -t xfs -o rw,nouuid,nodev,nosuid /dev/vda /mnt\n'
+        printf '/seed %s' "$operation"
+        printf ' %s' "$@"
+        printf '\numount /mnt\n'
+        ;;
+      normal-read)
+        echo 'mount -t xfs -o ro,nouuid,norecovery,nodev,nosuid /dev/vda /mnt'
+        echo '/exercise normal a14 read'
+        echo '/exercise normal a15 read'
+        echo 'umount /mnt'
+        ;;
+      saturated-read)
+        echo 'mount -t xfs -o ro,nouuid,norecovery,nodev,nosuid /dev/vda /mnt'
+        echo '/exercise saturated a14 read'
+        echo '/exercise saturated a15 read'
+        echo 'umount /mnt'
+        ;;
+      aligned-read)
+        echo 'mount -t xfs -o ro,nouuid,norecovery,nodev,nosuid /dev/vda /mnt'
+        echo '/exercise aligned a14 read'
+        echo '/exercise aligned a15 read'
+        echo 'umount /mnt'
+        ;;
+      fault-replay)
+        [[ $# == 1 && ( $1 == a14 || $1 == a15 || $1 == b14 || $1 == b15 ) ]]
+        echo 'mount -t xfs -o rw,nouuid,nodev,nosuid /dev/vda /mnt'
+        printf '/exercise fault %s read\n' "$1"
+        echo 'umount /mnt'
+        ;;
+      wrap-read)
+        echo 'mount -t xfs -o ro,nouuid,norecovery,nodev,nosuid /dev/vda /mnt'
+        echo '/exercise wrap a14 read'
+        echo 'umount /mnt'
+        ;;
+      postwrap-read)
+        echo 'mount -t xfs -o ro,nouuid,norecovery,nodev,nosuid /dev/vda /mnt'
+        echo '/exercise wrap a14 read'
+        echo '/exercise saturated b15 read'
+        echo '/exercise fault b15 read'
+        echo 'umount /mnt'
+        ;;
+      *) exit 2;;
+    esac
+    printf 'echo LINUX_PASS\ntrap - EXIT\npoweroff -f\n'
+} > "$log/recovery_init.sh"
+python3 "$log/recovery_init.py" "$LINUX_MODULES" "$BUSYBOX" "$log/init.cpio"
+boot=(-kernel "$LINUX_KERNEL" -initrd "$log/init.cpio" -append 'console=ttyS0 panic=1')
+case $operation in *-read) mode=',readonly=on';; *) mode='';; esac
+guest "$log" "$mode" exact
+grep '^LINUX_PASS' "$log.txt"
+if [[ $operation != *-read ]]; then
+    xfs_repair -n -m 2800 -f exact > "$log.repair" 2>&1
+    xfs_db -r -f -c 'agf 18' -c 'p bnolevel cntlevel freeblks longest btreeblks flcount' -c 'agi 18' -c 'p count freecount level' exact | tee "$log.geometry"
+fi
+echo PASS

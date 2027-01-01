@@ -96,7 +96,7 @@ cow_remap(struct volume *fs, struct changes *c, uint8_t *agf, uint8_t *ip,
 	be64enc(last + 8, be64dec(ip + 152));
 	uint8_t *record = ip + CORE + c->cow_index * 16;
 	be64enc(last + 16, be64dec(record) >> 9);
-	be64enc(record + 8, ((c->base + replacement) << 21) | len);
+	extent_store(fs, record, c->base + replacement, len);
 	if (be64dec(ip + 24) == 1)
 		be64enc(ip + 120, be64dec(ip + 120) & ~2ULL);
 	return 0;

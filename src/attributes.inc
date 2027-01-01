@@ -5,12 +5,12 @@ get_attrs(struct vnode *vp, int flags, const char *name, uint8_t **value,
 	  size_t *len, struct uio *list)
 {
 	uint8_t *p = NODE(vp)->data;
-	unsigned off = CORE + 8U * p[82], limit = VOL(vp)->isize;
+	unsigned off = (VOL(vp)->v4 ? 100 : CORE) + 8U * p[82], limit = VOL(vp)->isize;
 	*len = 0;
-	if (!p[82])
+	if (!p[82] || (VOL(vp)->v4 && p[83] == EXTENTS && !be16dec(p + 80)))
 		return name ? ENOATTR : 0;
 	if (p[83] == EXTENTS || p[83] == BTREE)
-		return leaf_attrs(vp, flags, name, value, len, list);
+		return VOL(vp)->v4 ? EOPNOTSUPP : leaf_attrs(vp, flags, name, value, len, list);
 	if (p[83] != LOCAL)
 		return EOPNOTSUPP;
 	if (off + 4 > limit)

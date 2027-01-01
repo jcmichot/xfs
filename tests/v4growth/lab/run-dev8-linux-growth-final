@@ -1,0 +1,26 @@
+#!/bin/bash
+set -eu
+v=$1
+W=$(cat dev8-dir)
+cd "$W/final-growth"
+log="$v-linux-growth"
+mkdir "$log"
+sed "/^add('init', init.encode())/i add('bmap-growth', Path('bmap-growth').read_bytes())" "$root/tools/recovery_init.py" > "$log/recovery_init.py"
+{
+    sed '/^mount -t xfs/,$d' "$root/tools/recovery_init.sh"
+    echo 'touch /XFS_DISPOSABLE_GUEST'
+    cat "$root/tests/v4growth/linux-check.sh"
+    printf '\ntrap - EXIT\npoweroff -f\n'
+} > "$log/recovery_init.sh"
+python3 "$log/recovery_init.py" "$LINUX_MODULES" "$BUSYBOX" "$log/init.cpio"
+timeout 1200 qemu-system-x86_64 -accel tcg -vga none -display none -serial stdio -m 512 -cpu max -nic none -no-reboot \
+    -kernel "$LINUX_KERNEL" -initrd "$log/init.cpio" -append 'console=ttyS0 panic=1' \
+    -drive "file=dec-$v,if=virtio,format=raw,readonly=on" \
+    -drive "file=bin-$v,if=virtio,format=raw,readonly=on" > "$log.raw" 2>&1
+tr -d '\r' < "$log.raw" > "$log.txt"
+test "$(grep -c '^LINUX_BMAP_OK' "$log.txt")" -eq 2
+for spec in dec:18 bin:31; do
+    name=${spec%:*}; last_ag=${spec#*:}
+    python3 "$root/tests/v4growth/physical.py" "$name-$v" "$last_ag" 4700 > "$name-$v.physical"
+done
+echo PASS

@@ -1,0 +1,24 @@
+#!/bin/bash
+set -eu
+. ./env
+W=$(cat dev11-dir)
+. "$here/guests.sh"
+here=$root/tests/production-v4
+cd "$W"
+log=seed-linux
+mkdir "$log"
+sed "/^add('init', init.encode())/i add('seed', Path('seed').read_bytes())" "$root/tools/recovery_init.py" > "$log/recovery_init.py"
+{
+    sed '/^mount -t xfs/,$d' "$root/tools/recovery_init.sh"
+    echo 'touch /XFS_DISPOSABLE_GUEST'
+    cat "$here/seed.sh"
+    printf 'trap - EXIT\npoweroff -f\n'
+} > "$log/recovery_init.sh"
+python3 "$log/recovery_init.py" "$LINUX_MODULES" "$BUSYBOX" "$log/init.cpio"
+boot=(-kernel "$LINUX_KERNEL" -initrd "$log/init.cpio" -append 'console=ttyS0 panic=1')
+guest "$log" '' exact
+grep '^DONE_SEED' "$log.txt"
+xfs_repair -n -m 2800 -f exact > exact.seed-repair 2>&1
+xfs_db -r -f -c 'sb 0' -c 'p dblocks agblocks agcount versionnum features2 logstart logblocks logsunit agblklog inopblog' -c 'agf 18' -c 'p length bnolevel cntlevel freeblks longest btreeblks flcount' -c 'agi 18' -c 'p level count freecount' exact > exact.seed-geometry
+cat exact.seed-geometry
+echo PASS

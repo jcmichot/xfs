@@ -1,0 +1,16 @@
+#!/bin/bash
+set -eu
+. ./env
+v=14.5
+sys=$D/vm$v
+W=$(cat dev11-dir)
+. "$here/guests.sh"
+here=$root/tests/production-v4
+cd "$W"
+bsd_guest wrap journal-wrap "$W/build-$v" DONE_WRAP exact
+rm -rf journal-wrap.iso journal-wrap.iso-root
+xfs_repair -n -m 2800 -f exact > journal-wrap.repair 2>&1
+grep 'xfs: log cycle=' journal-wrap.txt > journal-wrap.cycles
+cd "$root/.."
+bash run-dev11-linux wrap-read linux-wrap-read
+echo PASS

@@ -1,0 +1,15 @@
+#!/bin/bash
+set -eu
+. ./env
+v=$1
+sys=$D/vm$v
+W=$(cat dev11-dir)
+. "$here/guests.sh"
+here=$root/tests/production-v4
+cd "$W"
+bsd_guest "normal-$v" "$v-normal" "$W/build-$v" DONE_NORMAL exact
+rm -rf "$v-normal.iso" "$v-normal.iso-root"
+xfs_repair -n -m 2800 -f exact > "$v-normal.repair" 2>&1
+case "$v" in 14.5) prefix=a14;; 15.2) prefix=a15;; esac
+xfs_db -r -f -c 'agf 18' -c 'p bnolevel cntlevel freeblks longest btreeblks flcount' -c 'agi 18' -c 'p count freecount level' -c "path /d18/$prefix-000" -c 'p core.mode core.size' -c bmap exact > "$v-normal.geometry"
+echo PASS

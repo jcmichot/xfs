@@ -1,0 +1,20 @@
+#!/bin/bash
+set -eu
+v=$1
+G=$(cat geom7-dir)
+iso="$G/$v/iso-root"
+cp alpha/tests/geom/guest-md.sh "$iso/test"
+cp repair-port/restore repair-port/changed "$iso/"
+mkdir "$iso/fixtures"
+cp repair-port/fixtures/v?-bad.stream "$iso/fixtures/"
+genisoimage -quiet -R -b boot/cdboot -no-emul-boot -o "$G/$v/md.iso" "$iso"
+cd "$G/$v"
+timeout 1200 qemu-system-x86_64 -accel tcg -vga none -display none -serial stdio -m 4096 -cpu max -nic none -no-reboot \
+    -boot d -cdrom md.iso \
+    -drive file=wrong-sector,if=none,id=wrong,format=raw \
+    -device virtio-blk-pci,drive=wrong,addr=0x5,logical_block_size=4096,physical_block_size=4096 \
+    -drive file=v4,if=none,id=ro,format=raw,readonly=on \
+    -device virtio-blk-pci,drive=ro,addr=0x6 > md.raw 2>&1
+tr -d '\r' < md.raw > md.txt
+grep -E '^(EXPECT|GEOM_MD_PASS)' md.txt
+grep -q '^GEOM_MD_PASS' md.txt

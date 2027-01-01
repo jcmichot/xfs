@@ -23,7 +23,7 @@ static int rm_transfer(struct volume *fs, struct changes *c, uint8_t *agf,
 		return ENOSPC;
 	if (take)
 		*block = be32dec(fl + 36 + 4 * first);
-	if (*block < 6 || *block >= fs->agsize ||
+	if (!rmap_child_block(c, *block, be32dec(agf + 12)) ||
 	    owner_check(fs, c->base + *block, 1, (uint64_t)-5, 0))
 		return EIO;
 	for (unsigned i = take ? 1 : 0; i < n; i++)
@@ -89,7 +89,8 @@ static void rm_entry(struct changes *c, uint8_t *dst, struct rm_child *f)
 static int rm_read_side(struct volume *fs, struct changes *c, unsigned b,
 			unsigned level, struct rm_child **out)
 {
-	if (b < 6 || b >= fs->agsize || c->children >= 4 * c->rm_height + 4)
+	if (!rmap_child_block(c, b, MIN((uint64_t)fs->agsize, fs->blocks - c->base)) ||
+	    c->children >= 4 * c->rm_height + 4)
 		return EIO;
 	for (unsigned i = 0; i < c->children; i++)
 		if (c->rm[i].disk == c->base + b)
@@ -165,7 +166,12 @@ static int rm_cross(struct volume *fs, struct changes *c, uint8_t *agf,
 	    be32dec(peer->page + (before ? 12 : 8)) != old)
 		return EIO;
 	unsigned m = be16dec(peer->page + 6);
-	if (n + m > cap)
+	/* A metadata owner may straddle the two neighbouring leaves.
+	 * Account for the boundary merge before deciding if they fit. */
+	bool boundary = !l && n && (before ?
+	    rm_ag_mergeable(peer->page + 56 + 24 * (m - 1), buf) :
+	    rm_ag_mergeable(buf + 24 * (n - 1), peer->page + 56));
+	if (n + m - boundary > cap)
 		return 0;
 	if (before) {
 		memmove(buf + w * m, buf, w * n);
@@ -185,7 +191,10 @@ static int rm_cross(struct volume *fs, struct changes *c, uint8_t *agf,
 	be32enc(link->page + (before ? 8 : 12), b);
 	link->dirty = true;
 	be32enc(peer->page + (before ? 12 : 8), next);
-	rm_pack(peer, l, buf, n + m);
+	unsigned combined = n + m;
+	if (!l)
+		combined = rm_ag_coalesce(buf, combined);
+	rm_pack(peer, l, buf, combined);
 	rm_bounds(side->page + 56 + 40 * i, peer->page);
 	rm_bounds(gp->page + 56 + 40 * index, side->page);
 	side->dirty = gp->dirty = true;
@@ -308,6 +317,8 @@ static int rm_edit(struct volume *fs, struct changes *c, uint8_t *agf,
 			    be32dec(right->page + 8) != lb)
 				return EIO;
 			n += m;
+			if (!l)
+				n = rm_ag_coalesce(buf, n);
 			remove = 2;
 			if (n <= cap) {
 				unsigned next = be32dec(right->page + 12);

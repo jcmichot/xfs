@@ -1,0 +1,29 @@
+#!/bin/bash
+set -eu
+. ./env
+W=$(cat dev12-dir)
+. "$here/guests.sh"
+cd "$W"
+image=$1; capacity=$2; nominal=$3; ag=$4; shift=$5; files=$6; length=$7
+[[ $image =~ ^[a-z0-9.-]+$ && ! -e $image ]]
+truncate -s "$capacity" "$image"
+mkfs.xfs -K -m crc=0 -i size=256,projid32bit=0 -n ftype=0 -l size=64m -d agsize="${nominal}b" "$image" >"$image.mkfs" 2>&1
+log="$image-seed"
+mkdir "$log"
+sed "/^add('init', init.encode())/i add('deep', Path('deep').read_bytes())" "$root/tools/recovery_init.py" >"$log/recovery_init.py"
+{
+    sed '/^mount -t xfs/,$d' "$root/tools/recovery_init.sh"
+    echo 'touch /XFS_DISPOSABLE_GUEST'
+    echo 'mount -t xfs -o rw,nouuid,nodev,nosuid /dev/vda /mnt'
+    echo "/deep seed seed $ag $shift $files $length"
+    echo 'umount /mnt'
+    echo 'echo SEED_DONE'
+    printf 'trap - EXIT\npoweroff -f\n'
+} > "$log/recovery_init.sh"
+python3 "$log/recovery_init.py" "$LINUX_MODULES" "$BUSYBOX" "$log/init.cpio"
+boot=(-kernel "$LINUX_KERNEL" -initrd "$log/init.cpio" -append 'console=ttyS0 panic=1')
+guest "$log" '' "$image"
+grep '^SEED_DONE' "$log.txt"
+xfs_repair -n -m 2800 -f "$image" >"$image.seed-repair" 2>&1
+xfs_db -r -f -c "path /d$ag" -c 'p core.size core.nblocks core.nextents core.format' -c bmap "$image" >"$image.seed-map"
+echo PASS
