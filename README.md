@@ -96,11 +96,20 @@ The Linux column refers to XFS with the relevant kernel features and xfsprogs in
 | Check and repair an offline filesystem with native tools | Yes | No |
 | Scrub a mounted filesystem | Yes | No |
 
+## Repository structure
+
+| Directory | Description |
+|---|---|
+| `src/` | Kernel module, filesystem implementation and native utilities |
+| `docs/` | Documentation and project artwork |
+| `tools/` | Supplementary administration and recovery tools |
+
 ## Build and test
 
-Use an isolated FreeBSD guest with matching kernel sources. Run the following from the source directory.
+Use an isolated FreeBSD guest with matching kernel sources. Run the following commands from the repository root.
 
 ```sh
+cd src
 make clean
 make
 make newfs_xfs

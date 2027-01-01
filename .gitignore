@@ -19,7 +19,7 @@ opt_*.h
 export_syms
 
 # Userland binaries
-/newfs_xfs
+/src/newfs_xfs
 
 # Test images
 *.img
