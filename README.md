@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/xfs-freebsd.png" alt="XFS for FreeBSD" width="600">
+  <img src="docs/LogoXFS.webp" alt="XFS for FreeBSD" width="600">
 </p>
 
 # XFS for FreeBSD · alpha.0.1
@@ -15,7 +15,7 @@
 >
 > This software is provided **AS IS**, without warranty of any kind, including any warranty of data integrity, recoverability or fitness for a particular purpose.
 
-**Publication status — Documentation preview. The source import is pending.**
+**Current version — alpha.0.1**
 
 ## Project
 
@@ -98,7 +98,7 @@ The Linux column refers to XFS with the relevant kernel features and xfsprogs in
 
 ## Build and test
 
-Use an isolated FreeBSD guest with matching kernel sources. Run the following from the source directory once available.
+Use an isolated FreeBSD guest with matching kernel sources. Run the following from the source directory.
 
 ```sh
 make clean
